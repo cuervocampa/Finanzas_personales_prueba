@@ -1,0 +1,43 @@
+# Bytes compilados de Python (siempre ignorar)
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Entornos Virtuales (siempre ignorar)
+.venv/
+venv/
+env/
+
+# Configuración de IDEs (siempre ignorar)
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Archivos de sistema (siempre ignorar)
+.DS_Store
+Thumbs.db
+
+# Configuración local de Streamlit (secrets)
+# Mantenemos esto ignorado por seguridad de API Keys, incluso en privado.
+.streamlit/secrets.toml
+
+# Logs y temporales
+*.log
+tmp/
+
+# -------------------------------------------------------------------------
+# REPOSITORIO PRIVADO: Datos PERMITIDOS
+# -------------------------------------------------------------------------
+# Al ser un repositorio privado, permitimos subir la base de datos y los excels.
+# Si en el futuro se hace público, DEBES descomentar estas líneas para proteger tu privacidad.
+
+# finanzas.db
+# *.db
+# *.sqlite3
+# data/
+# *.xlsx
+# *.xls
+# *.csv
+# Diseño_00.docx
+# Movimientos_limpios.xlsx
