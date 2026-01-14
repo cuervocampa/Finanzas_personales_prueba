@@ -12,7 +12,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from datetime import datetime, timedelta
-from src.utils import resolve_yahoo_ticker, search_yahoo_symbol
+from src.utils import resolve_yahoo_ticker, search_yahoo_symbol, search_yahoo_symbols
 from src.styles import get_monarch_css, COLORS, get_section_header_html, vertical_space
 
 # Configuración de página
@@ -41,15 +41,36 @@ st.markdown(f'''
 # =============================================================================
 
 MERCADOS = {
+    # Europa Occidental
     "BME (España)": {"suffix": ".MC", "keywords": ["BME", "MADRID", "MC", "CONTINUO", "ESPAÑA"]},
-    "NYSE (EE.UU.)": {"suffix": "", "keywords": ["NYSE", "US", "USA"]},
-    "NASDAQ (EE.UU.)": {"suffix": "", "keywords": ["NASDAQ", "US", "USA"]},
     "LSE (Reino Unido)": {"suffix": ".L", "keywords": ["LOND", "LSE", "UK", "LONDRES"]},
-    "Xetra (Alemania)": {"suffix": ".DE", "keywords": ["XETRA", "GER", "DE", "ALEMANIA"]},
+    "Xetra (Alemania)": {"suffix": ".DE", "keywords": ["XETRA", "GER", "DE", "ALEMANIA", "FRANKFURT"]},
     "Euronext París": {"suffix": ".PA", "keywords": ["PAR", "PARIS", "FRANCIA"]},
-    "Euronext Amsterdam": {"suffix": ".AS", "keywords": ["AMS", "AMSTERDAM"]},
+    "Euronext Amsterdam": {"suffix": ".AS", "keywords": ["AMS", "AMSTERDAM", "HOLANDA"]},
+    "Euronext Bruselas": {"suffix": ".BR", "keywords": ["BRU", "BRUSELAS", "BELGICA"]},
+    "Euronext Lisboa": {"suffix": ".LS", "keywords": ["LIS", "LISBOA", "PORTUGAL"]},
     "Milán": {"suffix": ".MI", "keywords": ["MIL", "MILAN", "ITALIA"]},
-    "Toronto": {"suffix": ".TO", "keywords": ["TSE", "TORONTO", "CANADA"]},
+    "SIX Swiss (Suiza)": {"suffix": ".SW", "keywords": ["SWX", "SWISS", "SUIZA", "ZURICH"]},
+    
+    # Escandinavos (Nórdicos)
+    "Copenhague (Dinamarca)": {"suffix": ".CO", "keywords": ["CPH", "COPENHAGEN", "DINAMARCA", "DENMARK"]},
+    "Estocolmo (Suecia)": {"suffix": ".ST", "keywords": ["STO", "STOCKHOLM", "SUECIA", "SWEDEN"]},
+    "Helsinki (Finlandia)": {"suffix": ".HE", "keywords": ["HEL", "HELSINKI", "FINLANDIA", "FINLAND"]},
+    "Oslo (Noruega)": {"suffix": ".OL", "keywords": ["OSL", "OSLO", "NORUEGA", "NORWAY"]},
+    
+    # América
+    "NYSE (EE.UU.)": {"suffix": "", "keywords": ["NYSE", "US", "USA", "NEW YORK"]},
+    "NASDAQ (EE.UU.)": {"suffix": "", "keywords": ["NASDAQ", "US", "USA"]},
+    "Toronto (Canadá)": {"suffix": ".TO", "keywords": ["TSE", "TSX", "TORONTO", "CANADA"]},
+    "México": {"suffix": ".MX", "keywords": ["BMV", "MEXICO"]},
+    "Brasil (B3)": {"suffix": ".SA", "keywords": ["BOVESPA", "B3", "BRASIL", "SAO PAULO"]},
+    
+    # Asia-Pacífico
+    "Hong Kong": {"suffix": ".HK", "keywords": ["HKG", "HONG KONG", "HKEX"]},
+    "Tokio (Japón)": {"suffix": ".T", "keywords": ["TYO", "TOKYO", "JAPON", "JAPAN"]},
+    "Sídney (Australia)": {"suffix": ".AX", "keywords": ["ASX", "SYDNEY", "AUSTRALIA"]},
+    "Singapur": {"suffix": ".SI", "keywords": ["SGX", "SINGAPORE", "SINGAPUR"]},
+    "Seúl (Corea)": {"suffix": ".KS", "keywords": ["KRX", "SEOUL", "KOREA", "COREA"]},
 }
 
 # Colores para el dashboard
@@ -380,7 +401,7 @@ def create_gauge_chart(value: float, title: str, min_val: float = 0, max_val: fl
 
 
 def create_price_chart(hist: pd.DataFrame, ticker: str):
-    """Crea gráfico de evolución de precio con medias móviles - Estilo minimalista."""
+    """Crea gráfico de evolución de precio con medias móviles y volumen - Estilo minimalista."""
     if hist.empty:
         return None
     
@@ -388,8 +409,21 @@ def create_price_chart(hist: pd.DataFrame, ticker: str):
     hist = hist.copy()
     hist['SMA_50'] = hist['Close'].rolling(window=50).mean()
     hist['SMA_200'] = hist['Close'].rolling(window=200).mean()
+    hist['SMA_1000'] = hist['Close'].rolling(window=1000).mean()
     
-    fig = go.Figure()
+    # Verificar si hay datos de volumen
+    has_volume = "Volume" in hist.columns and not hist["Volume"].isnull().all()
+    
+    if has_volume:
+        # Crear subplot con eje X compartido (precio arriba, volumen abajo)
+        fig = make_subplots(
+            rows=2, cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.03,
+            row_heights=[0.75, 0.25]
+        )
+    else:
+        fig = make_subplots(rows=1, cols=1)
     
     # Precio de cierre - línea principal
     fig.add_trace(go.Scatter(
@@ -400,25 +434,54 @@ def create_price_chart(hist: pd.DataFrame, ticker: str):
         line=dict(color='#2563eb', width=2.5),
         fill='tozeroy',
         fillcolor='rgba(37, 99, 235, 0.08)'
-    ))
+    ), row=1, col=1)
     
     # SMA 50 - línea sutil
-    fig.add_trace(go.Scatter(
-        x=hist.index,
-        y=hist['SMA_50'],
-        mode='lines',
-        name='SMA 50',
-        line=dict(color='#f59e0b', width=1.5)
-    ))
+    if not hist['SMA_50'].isnull().all():
+        fig.add_trace(go.Scatter(
+            x=hist.index,
+            y=hist['SMA_50'],
+            mode='lines',
+            name='SMA 50',
+            line=dict(color='#f59e0b', width=1.5)
+        ), row=1, col=1)
     
     # SMA 200 - línea sutil
-    fig.add_trace(go.Scatter(
-        x=hist.index,
-        y=hist['SMA_200'],
-        mode='lines',
-        name='SMA 200',
-        line=dict(color='#8b5cf6', width=1.5)
-    ))
+    if not hist['SMA_200'].isnull().all():
+        fig.add_trace(go.Scatter(
+            x=hist.index,
+            y=hist['SMA_200'],
+            mode='lines',
+            name='SMA 200',
+            line=dict(color='#8b5cf6', width=1.5)
+        ), row=1, col=1)
+    
+    # SMA 1000 - línea para tendencia de largo plazo
+    if not hist['SMA_1000'].isnull().all():
+        fig.add_trace(go.Scatter(
+            x=hist.index,
+            y=hist['SMA_1000'],
+            mode='lines',
+            name='SMA 1000',
+            line=dict(color='#ef4444', width=2)
+        ), row=1, col=1)
+    
+    # Gráfico de Volumen (fila 2) - barras coloreadas
+    if has_volume:
+        colors = ['#10b981' if hist['Close'].iloc[i] >= hist['Open'].iloc[i] else '#ef4444' 
+                  for i in range(len(hist))]
+        
+        fig.add_trace(
+            go.Bar(
+                x=hist.index, 
+                y=hist["Volume"],
+                marker_color=colors,
+                name='Volumen',
+                opacity=0.7,
+                showlegend=False
+            ),
+            row=2, col=1
+        )
     
     fig.update_layout(
         title=dict(
@@ -426,28 +489,7 @@ def create_price_chart(hist: pd.DataFrame, ticker: str):
             font=dict(size=18, color='#1e293b', family='Inter, sans-serif'),
             x=0, xanchor='left'
         ),
-        xaxis=dict(
-            title=None,
-            showgrid=True,
-            gridcolor='rgba(226, 232, 240, 0.6)',
-            gridwidth=1,
-            linecolor='#e2e8f0',
-            tickfont=dict(size=11, color='#64748b'),
-            showline=True,
-            zeroline=False
-        ),
-        yaxis=dict(
-            title=None,
-            showgrid=True,
-            gridcolor='rgba(226, 232, 240, 0.6)',
-            gridwidth=1,
-            linecolor='#e2e8f0',
-            tickfont=dict(size=11, color='#64748b'),
-            showline=True,
-            zeroline=False,
-            side='right'
-        ),
-        height=380,
+        height=550 if has_volume else 380,
         paper_bgcolor='white',
         plot_bgcolor='white',
         legend=dict(
@@ -461,8 +503,50 @@ def create_price_chart(hist: pd.DataFrame, ticker: str):
         ),
         hovermode='x unified',
         margin=dict(l=20, r=60, t=60, b=40),
-        hoverlabel=dict(bgcolor='white', font_size=12, font_family='Inter, sans-serif')
+        hoverlabel=dict(bgcolor='white', font_size=12, font_family='Inter, sans-serif'),
+        xaxis_rangeslider_visible=False
     )
+    
+    # Configurar ejes del gráfico de precios (fila 1)
+    fig.update_xaxes(
+        showgrid=True,
+        gridcolor='rgba(226, 232, 240, 0.6)',
+        gridwidth=1,
+        linecolor='#e2e8f0',
+        tickfont=dict(size=11, color='#64748b'),
+        showline=True,
+        zeroline=False,
+        row=1, col=1
+    )
+    fig.update_yaxes(
+        showgrid=True,
+        gridcolor='rgba(226, 232, 240, 0.6)',
+        gridwidth=1,
+        linecolor='#e2e8f0',
+        tickfont=dict(size=11, color='#64748b'),
+        showline=True,
+        zeroline=False,
+        side='right',
+        row=1, col=1
+    )
+    
+    # Configurar ejes del gráfico de volumen (fila 2)
+    if has_volume:
+        fig.update_xaxes(
+            showgrid=True,
+            gridcolor='rgba(226, 232, 240, 0.6)',
+            linecolor='#e2e8f0',
+            tickfont=dict(size=11, color='#64748b'),
+            row=2, col=1
+        )
+        fig.update_yaxes(
+            showgrid=True,
+            gridcolor='rgba(226, 232, 240, 0.6)',
+            linecolor='#e2e8f0',
+            tickfont=dict(size=11, color='#64748b'),
+            side='right',
+            row=2, col=1
+        )
     
     return fig
 
@@ -722,14 +806,30 @@ def create_fundamentals_evolution_chart(income_stmt: pd.DataFrame, ticker: str):
 def create_value_radar_chart(info: dict, ticker: str):
     """Crea un gráfico radar con métricas de valoración - Estilo minimalista."""
     
+    # Función auxiliar para normalizar ratios/porcentajes
+    def normalize_ratio(value):
+        """Convierte a formato ratio (0-1). Si ya es >1, divide entre 100."""
+        if value is None or not isinstance(value, (int, float)):
+            return None
+        # Si el valor absoluto es mayor que 1, asumimos que está en porcentaje
+        if abs(value) > 1:
+            return value / 100
+        return value
+    
+    # Obtener valores normalizados
+    roe_val = normalize_ratio(info.get('returnOnEquity'))
+    margin_val = normalize_ratio(info.get('profitMargins'))
+    yield_val = normalize_ratio(info.get('dividendYield'))
+    
     # Definir métricas y sus rangos ideales (para normalizar)
+    # Todos los valores deben estar en formato ratio (0-1) para métricas de porcentaje
     metrics = {
         'PER': {'value': info.get('trailingPE'), 'ideal': 15, 'max': 50, 'inverse': True},
         'P/B': {'value': info.get('priceToBook'), 'ideal': 1.5, 'max': 5, 'inverse': True},
         'P/S': {'value': info.get('priceToSalesTrailing12Months'), 'ideal': 2, 'max': 10, 'inverse': True},
-        'ROE': {'value': info.get('returnOnEquity'), 'ideal': 0.15, 'max': 0.4, 'inverse': False},
-        'Margen': {'value': info.get('profitMargins'), 'ideal': 0.15, 'max': 0.4, 'inverse': False},
-        'Yield': {'value': info.get('dividendYield'), 'ideal': 0.04, 'max': 0.08, 'inverse': False},
+        'ROE': {'value': roe_val, 'ideal': 0.15, 'max': 0.4, 'inverse': False},
+        'Margen': {'value': margin_val, 'ideal': 0.15, 'max': 0.4, 'inverse': False},
+        'Yield': {'value': yield_val, 'ideal': 0.04, 'max': 0.08, 'inverse': False},
     }
     
     categories = []
@@ -855,24 +955,89 @@ def get_score_color(score: float, inverse: bool = False) -> str:
 # Sidebar: Selección de ticker y mercado
 st.sidebar.header("🔍 Selección de Activo")
 
-# Input para ticker
-ticker_input = st.sidebar.text_input(
-    "Ticker",
-    value="MSFT",
-    help="Introduce el símbolo del ticker (ej: AAPL, MSFT, VIS, NVDA)"
-).upper().strip()
+# Inicializar session state para el símbolo seleccionado
+if 'selected_ticker_yf' not in st.session_state:
+    st.session_state.selected_ticker_yf = None
 
-# Selector de mercado
-mercado_selected = st.sidebar.selectbox(
-    "Mercado",
-    list(MERCADOS.keys()),
-    index=1,  # NYSE por defecto
-    help="Selecciona el mercado donde cotiza el activo"
-)
+# Búsqueda por nombre (primero para que sea más prominente)
+st.sidebar.subheader("🔎 Buscar por nombre")
+search_query = st.sidebar.text_input("Buscar empresa", placeholder="Ej: Novo Nordisk, Apple...", key="search_query")
+
+# Variable para almacenar el ticker final a analizar
+ticker_yf = None
+analyze_from_search = False
+
+if search_query:
+    # Buscar solo valores (acciones), sin límite práctico (50 resultados)
+    found_results = search_yahoo_symbols(search_query, max_results=50, only_equity=True)
+    if found_results:
+        # Crear opciones para el selectbox con formato legible
+        options = ["-- Selecciona un resultado --"]
+        options_map = {}
+        
+        for result in found_results:
+            symbol = result['symbol']
+            name = result['name'][:40] + "..." if len(result['name']) > 40 else result['name']
+            exchange = result['exchange_display'] or result['exchange']
+            tipo = result['type']
+            
+            # Formato: SÍMBOLO | Nombre | Mercado
+            option_label = f"{symbol} | {name} | {exchange}"
+            options.append(option_label)
+            options_map[option_label] = symbol
+        
+        selected_option = st.sidebar.selectbox(
+            f"📊 Resultados ({len(found_results)})",
+            options,
+            key="search_results_select"
+        )
+        
+        if selected_option != "-- Selecciona un resultado --":
+            ticker_yf = options_map[selected_option]
+            st.sidebar.success(f"✅ Símbolo seleccionado: **`{ticker_yf}`**")
+            analyze_from_search = True
+    else:
+        st.sidebar.warning("No se encontró ningún resultado")
+
+st.sidebar.markdown("---")
+
+# Entrada manual (alternativa)
+st.sidebar.subheader("✏️ O introduce manualmente")
+
+col1, col2 = st.sidebar.columns([2, 1])
+with col1:
+    ticker_input = st.text_input(
+        "Ticker",
+        value="",
+        help="Introduce el símbolo (ej: AAPL, NVO.CO)",
+        key="manual_ticker"
+    ).upper().strip()
+
+with col2:
+    # Selector de mercado (solo si no tiene punto)
+    mercado_selected = st.selectbox(
+        "Mercado",
+        list(MERCADOS.keys()),
+        index=4,  # NYSE por defecto
+        help="Mercado",
+        key="mercado_select",
+        label_visibility="collapsed"
+    )
+
+# Construir símbolo Yahoo desde entrada manual (si no viene de búsqueda)
+if not analyze_from_search and ticker_input:
+    if "." in ticker_input:
+        ticker_yf = ticker_input
+    else:
+        suffix = MERCADOS[mercado_selected]["suffix"]
+        if suffix:
+            ticker_yf = f"{ticker_input}{suffix}"
+        else:
+            ticker_yf = ticker_input
 
 # Periodo de análisis
 periodo_selected = st.sidebar.selectbox(
-    "Periodo histórico",
+    "📅 Periodo histórico",
     ["1y", "2y", "3y", "5y", "10y", "max"],
     index=3,  # 5 años por defecto
     format_func=lambda x: {
@@ -881,36 +1046,18 @@ periodo_selected = st.sidebar.selectbox(
     }.get(x, x)
 )
 
-# Construir símbolo Yahoo
-suffix = MERCADOS[mercado_selected]["suffix"]
-if suffix:
-    ticker_yf = f"{ticker_input}{suffix}"
-else:
-    ticker_yf = ticker_input
-
-st.sidebar.markdown(f"**Símbolo Yahoo:** `{ticker_yf}`")
+# Mostrar símbolo final
+if ticker_yf:
+    st.sidebar.markdown(f"**🎯 Símbolo a analizar:** `{ticker_yf}`")
 
 # Botón de análisis
-analyze_button = st.sidebar.button("🔍 Analizar", type="primary", use_container_width=True)
-
-# Búsqueda alternativa
-st.sidebar.markdown("---")
-st.sidebar.subheader("🔎 Búsqueda por nombre")
-search_query = st.sidebar.text_input("Buscar empresa", placeholder="Ej: Apple, Microsoft...")
-
-if search_query:
-    found_symbol = search_yahoo_symbol(search_query)
-    if found_symbol:
-        st.sidebar.success(f"Encontrado: **{found_symbol}**")
-        st.sidebar.caption("Copia este símbolo al campo Ticker arriba")
-    else:
-        st.sidebar.warning("No se encontró ningún resultado")
+analyze_button = st.sidebar.button("🚀 Analizar", type="primary", use_container_width=True)
 
 # =============================================================================
 # CONTENIDO PRINCIPAL
 # =============================================================================
 
-if analyze_button or ticker_input:
+if ticker_yf and (analyze_button or analyze_from_search):
     
     with st.spinner(f"📡 Analizando {ticker_yf}..."):
         # Obtener datos
@@ -1022,12 +1169,21 @@ if analyze_button or ticker_input:
     st.markdown("")
     col_v6, col_v7, col_v8, col_v9, col_v10 = st.columns(5)
     
+    # Función auxiliar para convertir ratio a porcentaje de forma segura
+    # Yahoo Finance a veces devuelve 0.15 (15%) y otras veces 15.0 (15%)
+    def ratio_to_pct(value):
+        """Convierte un ratio a porcentaje. Si el valor ya parece ser porcentaje (>1), no multiplica."""
+        if value is None or not isinstance(value, (int, float)):
+            return None
+        # Si el valor absoluto es mayor que 1, asumimos que ya está en porcentaje
+        if abs(value) > 1:
+            return value
+        # Si es menor que 1, es un ratio que hay que multiplicar por 100
+        return value * 100
+    
     with col_v6:
         roe = info.get('returnOnEquity')
-        if roe:
-            roe_display = roe * 100
-        else:
-            roe_display = None
+        roe_display = ratio_to_pct(roe)
         create_metric_card(
             "ROE (%)", roe_display, suffix="%",
             help_text="Return on Equity. >15% es bueno, >20% excelente."
@@ -1035,10 +1191,7 @@ if analyze_button or ticker_input:
     
     with col_v7:
         roa = info.get('returnOnAssets')
-        if roa:
-            roa_display = roa * 100
-        else:
-            roa_display = None
+        roa_display = ratio_to_pct(roa)
         create_metric_card(
             "ROA (%)", roa_display, suffix="%",
             help_text="Return on Assets. >5% es aceptable, >10% es muy bueno."
@@ -1046,10 +1199,7 @@ if analyze_button or ticker_input:
     
     with col_v8:
         profit_margin = info.get('profitMargins')
-        if profit_margin:
-            margin_display = profit_margin * 100
-        else:
-            margin_display = None
+        margin_display = ratio_to_pct(profit_margin)
         create_metric_card(
             "Margen Neto (%)", margin_display, suffix="%",
             help_text="Net Profit Margin. >10% es bueno, >20% excelente."
@@ -1088,10 +1238,7 @@ if analyze_button or ticker_input:
     div_cagr = calculate_dividend_cagr(dividends)
     
     with col_d1:
-        if div_yield:
-            yield_display = div_yield * 100
-        else:
-            yield_display = None
+        yield_display = ratio_to_pct(div_yield)
         create_metric_card(
             "Dividend Yield (%)", yield_display, suffix="%",
             help_text="Rentabilidad por dividendo anual. >3% es atractivo, >5% puede indicar riesgo."
@@ -1104,16 +1251,14 @@ if analyze_button or ticker_input:
         )
     
     with col_d3:
-        if payout:
-            payout_display = payout * 100
-        else:
-            payout_display = None
+        payout_display = ratio_to_pct(payout)
         create_metric_card(
             "Payout Ratio (%)", payout_display, suffix="%",
             help_text="% de beneficios que se pagan como dividendo. <60% es sostenible."
         )
     
     with col_d4:
+        # CAGR ya viene en porcentaje desde calculate_dividend_cagr
         create_metric_card(
             "CAGR Dividendos (%)", div_cagr, suffix="%",
             help_text="Crecimiento anual compuesto del dividendo."

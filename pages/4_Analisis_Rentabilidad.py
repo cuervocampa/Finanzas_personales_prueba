@@ -2,7 +2,9 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from datetime import datetime, date
+from dateutil.relativedelta import relativedelta
 import numpy as np
 import io
 from src.utils import get_price_yahoo, get_exchange_rate_yahoo, resolve_yahoo_ticker
@@ -232,6 +234,7 @@ if uploaded_file is None:
         *   **TWR (Time-Weighted Return):** Mide el desempeño de la cartera **aislando** el efecto de tus aportaciones o retiradas. Es la métrica correcta para comparar tu habilidad como inversor frente a un índice o fondo.
         *   **CAGR (Compound Annual Growth Rate):** Tasa de crecimiento anual compuesto. Es la tasa anual constante imaginaria a la que habría crecido la inversión.
         *   **PER (Price-to-Earnings):** Veces que el precio contiene el beneficio. PER bajo suele indicar "barato" (Value), PER alto "caro" o altas expectativas (Growth).
+        *   **MN200:** Media móvil de las últimas 200 sesiones (aprox. 10 meses). Útil para ver la tendencia de medio plazo.
         *   **MN1000:** Media móvil de las últimas 1000 sesiones (aprox. 4 años). Útil para ver la tendencia de largo plazo.
         """)
     
@@ -265,9 +268,12 @@ else:
     
 max_date = date.today()
 
+# Por defecto, comenzar desde la primera fecha disponible
+default_start = min_date
+
 date_range = st.sidebar.date_input(
     "Rango de Fechas (Adquisición)",
-    value=(min_date, max_date),
+    value=(default_start, max_date),
     min_value=min_date,
     max_value=max_date
 )
@@ -355,6 +361,36 @@ while next_end <= end_d:
                 next_end = date(curr_y, next_m_sub, 1) - pd.Timedelta(days=1)
                 next_end = next_end.date()
 
+# Añadir el periodo en curso (año/trimestre/mes actual) si no está completo pero está dentro del rango
+today = date.today()
+if period_option == "Anual":
+    # Si el año actual no se ha completado, añadir una entrada especial para el año en curso
+    current_year_end = date(today.year, 12, 31)
+    # Verificar si el año en curso no está ya en period_ends y el año actual está dentro del rango
+    if current_year_end not in period_ends and today >= start_d:
+        # Usar la fecha de hoy para evaluar el valor actual del año en curso
+        period_ends.append(today)  # Añadimos la fecha actual como "corte" del año en curso
+elif period_option == "Trimestral":
+    # Trimestre actual
+    q = (today.month - 1) // 3 + 1
+    if q == 4:
+        current_q_end = date(today.year, 12, 31)
+    else:
+        m_end = q * 3
+        d_end = 31 if m_end in [3, 12] else 30
+        current_q_end = date(today.year, m_end, d_end)
+    if current_q_end not in period_ends and today >= start_d:
+        period_ends.append(today)
+else:  # Mensual
+    # Mes actual
+    if today.month == 12:
+        current_m_end = date(today.year, 12, 31)
+    else:
+        current_m_end = date(today.year, today.month + 1, 1) - pd.Timedelta(days=1)
+        current_m_end = current_m_end.date()
+    if current_m_end not in period_ends and today >= start_d:
+        period_ends.append(today)
+
 # FILTRO JERÁRQUICO 1: Tipo de Activo (Acción/Cripto)
 tipos_avail = sorted(list(df_proc["Tipo"].unique()))
 selected_tipos = st.sidebar.multiselect("Tipo de Activo", tipos_avail, default=tipos_avail)
@@ -365,8 +401,21 @@ if selected_tipos:
 else:
     df_tipo_filtered = df_proc
 
-# FILTRO JERÁRQUICO 2: Nombre (solo los del tipo seleccionado)
+# Para filas con Nombre inválido, usar Ticker como fallback ANTES de construir filtros
+df_proc["Nombre"] = df_proc.apply(
+    lambda row: row["Ticker/Moneda"] if pd.isna(row["Nombre"]) or str(row["Nombre"]).strip() in ['', '#N/A', 'nan'] else row["Nombre"],
+    axis=1
+)
+
+# FILTRO JERÁRQUICO 2: Nombre (solo los del tipo seleccionado) - ahora incluye todos
 nombres_avail = sorted(list(df_tipo_filtered["Nombre"].dropna().unique()))
+# También incluir tickers para filas sin nombre original
+tickers_sin_nombre = df_tipo_filtered[df_tipo_filtered["Nombre"].isna()]["Ticker/Moneda"].unique()
+for t in tickers_sin_nombre:
+    if t not in nombres_avail:
+        nombres_avail.append(t)
+nombres_avail = sorted(nombres_avail)
+
 selected_nombres = st.sidebar.multiselect(
     "Nombre", 
     nombres_avail, 
@@ -393,9 +442,14 @@ selected_brokers = st.sidebar.multiselect(
 estados_avail = ["Abierta", "Cerrada"]
 selected_estados = st.sidebar.multiselect("Estado", estados_avail, default=estados_avail)
 
-# Crear máscara con manejo de None en fechas
+# Para filas con fecha inválida, usar fecha de hoy como fallback (no excluirlas)
+df_proc["Fecha de adquisición (original)"] = df_proc["Fecha de adquisición"]
+df_proc["Fecha de adquisición"] = df_proc["Fecha de adquisición"].apply(
+    lambda x: x if pd.notna(x) else date.today()
+)
+
+# Crear máscara - ahora incluye filas por Nombre O Ticker
 mask = (
-    (df_proc["Fecha de adquisición"].notna()) &  # Solo fechas válidas
     (df_proc["Fecha de adquisición"] >= start_d) &
     (df_proc["Fecha de adquisición"] <= end_d) &
     (df_proc["Tipo"].isin(selected_tipos)) &
@@ -408,6 +462,123 @@ df_filtered = df_proc[mask].copy()
 if df_filtered.empty:
     st.warning("No hay datos que coincidan con los filtros seleccionados.")
     st.stop()
+
+# -----------------------------------------------------------------------------
+# Recálculo de datos faltantes/erróneos usando yfinance
+# -----------------------------------------------------------------------------
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_ticker_info_yf(ticker, mercado, tipo):
+    """
+    Obtiene información básica del ticker desde yfinance:
+    - Nombre largo
+    - Moneda de cotización
+    """
+    try:
+        if tipo == "cripto":
+            ticker_yf = f"{ticker}-EUR"
+        else:
+            # Usar resolve_yahoo_ticker para obtener el símbolo correcto
+            ticker_yf = resolve_yahoo_ticker(ticker, mercado, "valor", None)
+            if not ticker_yf:
+                ticker_yf = ticker
+        
+        t_obj = yf.Ticker(ticker_yf)
+        info = t_obj.info
+        
+        # Verificar que obtuvimos datos válidos
+        if not info or info.get('regularMarketPrice') is None:
+            # Si no hay precio, probablemente el símbolo no es válido
+            return None, None
+        
+        nombre = info.get('longName') or info.get('shortName') or ticker
+        moneda = info.get('currency', 'EUR')
+        
+        return nombre, moneda
+    except:
+        return None, None
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_historical_price_yf(ticker, mercado, moneda_original, fecha, tipo):
+    """
+    Obtiene el precio histórico a una fecha específica en EUR.
+    """
+    try:
+        if tipo == "cripto":
+            ticker_yf = f"{ticker}-EUR"
+        else:
+            ticker_yf = resolve_yahoo_ticker(ticker, mercado, "valor", moneda_original)
+        
+        # Convertir fecha a Timestamp
+        ts_date = pd.Timestamp(fecha)
+        
+        # Obtener precio y tipo de cambio
+        price = get_price_yahoo(ticker, mercado, moneda_original, ts_date, "valor" if tipo != "cripto" else "cripto")
+        fx = get_exchange_rate_yahoo(moneda_original, ts_date) if moneda_original and moneda_original != 'EUR' else 1.0
+        
+        if pd.notna(price) and pd.notna(fx):
+            return price * fx
+        return None
+    except:
+        return None
+
+def enrich_position_data(row):
+    """
+    Recalcula/corrige datos de una posición usando yfinance:
+    - Nombre (si está vacío o es #N/A)
+    - Moneda (si está vacía o es #N/A)
+    - Valor de adquisición (si está vacío, se calcula como cantidad × precio histórico)
+    """
+    ticker = row["Ticker/Moneda"]
+    mercado = row["Mercado"]
+    tipo = row["Tipo"]
+    tipo_yf = "cripto" if tipo == "Cripto" else "valor"
+    
+    # Valores originales
+    nombre = row.get("Nombre")
+    moneda = row.get("Moneda")
+    valor_adq = row.get("Valor de adquisición")
+    cantidad = row.get("Número de acciones/criptos")
+    fecha_adq = row.get("Fecha de adquisición")
+    
+    # Verificar si necesitamos recalcular
+    nombre_invalido = pd.isna(nombre) or str(nombre).strip() in ['', '#N/A', 'nan']
+    moneda_invalida = pd.isna(moneda) or str(moneda).strip() in ['', '#N/A', 'nan']
+    valor_invalido = pd.isna(valor_adq) or valor_adq == 0
+    
+    # Si hay datos inválidos, consultamos yfinance
+    if nombre_invalido or moneda_invalida:
+        yf_nombre, yf_moneda = get_ticker_info_yf(ticker, mercado, tipo_yf)
+        if nombre_invalido and yf_nombre:
+            nombre = yf_nombre
+        if moneda_invalida and yf_moneda:
+            moneda = yf_moneda
+    
+    # Si el valor de adquisición es inválido, lo recalculamos
+    if valor_invalido and pd.notna(cantidad) and cantidad > 0 and pd.notna(fecha_adq):
+        precio_historico = get_historical_price_yf(ticker, mercado, moneda, fecha_adq, tipo_yf)
+        if precio_historico:
+            valor_adq = cantidad * precio_historico
+    
+    return pd.Series([nombre, moneda, valor_adq])
+
+# Aplicar enriquecimiento de datos
+with st.spinner("Verificando y corrigiendo datos del Excel con yfinance..."):
+    enriched = df_filtered.apply(enrich_position_data, axis=1)
+    df_filtered["Nombre"] = enriched[0]
+    df_filtered["Moneda"] = enriched[1]
+    df_filtered["Valor de adquisición"] = enriched[2]
+
+# Mostrar aviso si hubo correcciones
+filas_corregidas = df_filtered[
+    (df_filtered["Fecha de adquisición (original)"].isna()) |
+    (df_filtered["Nombre"] != df_proc.loc[df_filtered.index, "Nombre"]) |
+    (df_filtered["Moneda"] != df_proc.loc[df_filtered.index, "Moneda"])
+]
+if not filas_corregidas.empty:
+    with st.expander(f"⚠️ {len(filas_corregidas)} posiciones corregidas automáticamente", expanded=False):
+        st.caption("Estas posiciones tenían datos faltantes o erróneos en el Excel y fueron corregidas usando yfinance:")
+        st.dataframe(filas_corregidas[["Ticker/Moneda", "Nombre", "Moneda", "Fecha de adquisición", "Valor de adquisición"]].head(20))
 
 # -----------------------------------------------------------------------------
 # Cálculo de Precio Actual (Valoración a fecha fin de filtro)
@@ -463,8 +634,8 @@ with st.spinner(f"Calculando valoraciones a fecha {end_d}..."):
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_fundamentals_and_technicals_v3(ticker, mercado, moneda, tipo):
     """
-    Obtiene PER, EPS y Media Móvil 1000 sesiones.
-    Devuelve (per, eps, mn1000).
+    Obtiene PER, EPS, Media Móvil 200 sesiones y Media Móvil 1000 sesiones.
+    Devuelve (per, eps, mn200, mn1000).
     """
     try:
         if tipo == "cripto":
@@ -478,25 +649,27 @@ def get_fundamentals_and_technicals_v3(ticker, mercado, moneda, tipo):
         per = info.get('trailingPE')
         eps = info.get('trailingEps')
         
-        # Calcular MN1000 (aprox 4 años)
-        # Descargamos 5 años para asegurar
+        # Descargamos 5 años de datos para asegurar suficientes sesiones
         hist = t_obj.history(period="5y")
+        
         if not hist.empty and len(hist) > 0:
-            # Media de las últimas 1000 sesiones (o las que haya si son menos)
-            # Usamos tail(1000) y mean()
+            # Media de las últimas 200 sesiones (aprox 10 meses)
+            mn200 = hist['Close'].tail(200).mean()
+            # Media de las últimas 1000 sesiones (aprox 4 años)
             mn1000 = hist['Close'].tail(1000).mean()
         else:
+            mn200 = None
             mn1000 = None
             
-        return pd.Series([per, eps, mn1000])
+        return pd.Series([per, eps, mn200, mn1000])
     except:
-        return pd.Series([None, None, None])
+        return pd.Series([None, None, None, None])
 
 # Solo calcular para posiciones abiertas, para ahorrar tiempo
 # Opcional: Calcular para todas si se quiere ver histórico, pero PER/EPS son actuales.
 # Lo haremos para todas las filas visibles para consistencia, aunque para cerradas el PER actual no aplica tanto a la operación pasada.
 # Pero el usuario lo pide en la tabla.
-with st.spinner("Obteniendo datos fundamentales (PER, EPS, MN1000)..."):
+with st.spinner("Obteniendo datos fundamentales (PER, EPS, MN200, MN1000)..."):
     # Optimizacion: Obtener datos únicos por ticker para no llamar a la API N veces
     unique_tickers = df_filtered[["Ticker/Moneda", "Mercado", "Moneda", "Tipo"]].drop_duplicates()
     
@@ -509,9 +682,9 @@ with st.spinner("Obteniendo datos fundamentales (PER, EPS, MN1000)..."):
         fundamentals_map[t] = res
         
     def apply_fundamentals(row):
-        return fundamentals_map.get(row["Ticker/Moneda"], pd.Series([None, None, None]))
+        return fundamentals_map.get(row["Ticker/Moneda"], pd.Series([None, None, None, None]))
 
-    df_filtered[["PER", "EPS", "MN1000"]] = df_filtered.apply(apply_fundamentals, axis=1)
+    df_filtered[["PER", "EPS", "MN200", "MN1000"]] = df_filtered.apply(apply_fundamentals, axis=1)
 
 # -----------------------------------------------------------------------------
 # Cálculo de Columnas Temporales (Periodificación)
@@ -566,7 +739,24 @@ if period_ends:
     total_steps = len(period_ends)
     
     for i, p_date in enumerate(period_ends):
-        col_name = p_date.strftime("%Y" if period_option == "Anual" else "%Y-%m-%d")
+        # Generar nombre de columna
+        if period_option == "Anual":
+            # Si es la fecha de hoy, marcar como año en curso (YTD = Year To Date)
+            if p_date == today:
+                col_name = f"{p_date.year} (YTD)"
+            else:
+                col_name = p_date.strftime("%Y")
+        elif period_option == "Trimestral":
+            if p_date == today:
+                col_name = p_date.strftime("%Y-%m-%d") + " (QTD)"
+            else:
+                col_name = p_date.strftime("%Y-%m-%d")
+        else:  # Mensual
+            if p_date == today:
+                col_name = p_date.strftime("%Y-%m-%d") + " (MTD)"
+            else:
+                col_name = p_date.strftime("%Y-%m-%d")
+        
         # Evitar duplicados si end_d coincide con un periodo
         if col_name in df_filtered.columns: continue
         
@@ -575,7 +765,7 @@ if period_ends:
         # Calcular columna
         # Optimizacion: Solo calcular para filas activas en esa fecha
         # Pero apply es más simple de leer.
-        df_filtered[col_name] = df_filtered.apply(lambda r: get_value_at_date(r, p_date), axis=1)
+        df_filtered[col_name] = df_filtered.apply(lambda r, pd=p_date: get_value_at_date(r, pd), axis=1)
         
         my_bar.progress((i + 1) / total_steps, text=f"Calculando {col_name}...")
         
@@ -599,6 +789,87 @@ df_filtered["Resultado (%)"] = df_filtered.apply(
     lambda x: (x["Resultado"] / x["Valor de adquisición"] * 100) if x["Valor de adquisición"] != 0 else 0.0, 
     axis=1
 )
+
+# -----------------------------------------------------------------------------
+# Cálculo de Resultado YTD (Year To Date - rendimiento del año en curso)
+# -----------------------------------------------------------------------------
+def calc_resultado_ytd(row):
+    """
+    Calcula el resultado del año en curso (YTD).
+    - Si la posición fue comprada este año: Valor Actual - Valor de Adquisición
+    - Si la posición existía antes del 1 de enero: Valor Actual - Valor al 1 de enero
+    - Si la posición fue vendida antes del inicio de este año: 0
+    """
+    try:
+        f_compra = row["Fecha de adquisición"]
+        f_venta = row["Fecha de venta"]
+        cantidad = row["Número de acciones/criptos"]
+        valor_actual = row["Precio Actual"]
+        
+        # Validaciones básicas
+        if pd.isna(f_compra) or pd.isna(cantidad) or cantidad == 0:
+            return pd.Series([0.0, 0.0])
+        
+        # Convertir a date si es necesario
+        if isinstance(f_compra, str):
+            try:
+                f_compra = datetime.strptime(f_compra, "%Y-%m-%d").date()
+            except:
+                return pd.Series([0.0, 0.0])
+        elif isinstance(f_compra, pd.Timestamp):
+            f_compra = f_compra.date()
+            
+        if pd.notna(f_venta):
+            if isinstance(f_venta, str):
+                try:
+                    f_venta = datetime.strptime(f_venta, "%Y-%m-%d").date()
+                except:
+                    f_venta = None
+            elif isinstance(f_venta, pd.Timestamp):
+                f_venta = f_venta.date()
+        
+        # Inicio del año en curso
+        inicio_anio = date(today.year, 1, 1)
+        
+        # Si la posición se vendió antes del inicio de este año, no hay resultado YTD
+        if pd.notna(f_venta) and f_venta < inicio_anio:
+            return pd.Series([0.0, 0.0])
+        
+        # Determinar el valor de referencia inicial para YTD
+        if f_compra >= inicio_anio:
+            # Comprada este año: usamos el valor de adquisición
+            valor_inicio_ytd = row["Valor de adquisición"]
+        else:
+            # Existía antes del 1 de enero: calcular valor al 1 de enero
+            valor_inicio_ytd = get_value_at_date(row, inicio_anio)
+            # Si no se pudo obtener precio al 1 de enero, usar valor de adquisición como fallback
+            if valor_inicio_ytd == 0.0:
+                valor_inicio_ytd = row["Valor de adquisición"]
+        
+        # Determinar el valor final
+        if pd.notna(f_venta) and f_venta <= today:
+            # Se vendió este año: usar valor de venta
+            valor_final_ytd = row["Valor de venta"]
+        else:
+            # Posición abierta: usar precio actual
+            valor_final_ytd = valor_actual
+        
+        # Calcular resultado YTD
+        resultado_ytd = valor_final_ytd - valor_inicio_ytd
+        
+        # Calcular porcentaje YTD
+        if valor_inicio_ytd != 0:
+            resultado_ytd_pct = (resultado_ytd / valor_inicio_ytd) * 100
+        else:
+            resultado_ytd_pct = 0.0
+            
+        return pd.Series([resultado_ytd, resultado_ytd_pct])
+        
+    except Exception:
+        return pd.Series([0.0, 0.0])
+
+with st.spinner("Calculando resultado YTD..."):
+    df_filtered[["Resultado YTD", "Resultado YTD (%)"]] = df_filtered.apply(calc_resultado_ytd, axis=1)
 
 # -----------------------------------------------------------------------------
 # Cálculo de Métricas de Rentabilidad por Fila (MWR, TWR, CAGR)
@@ -678,11 +949,14 @@ column_order = [
     'Precio Actual',
     'Resultado',
     'Resultado (%)',
+    'Resultado YTD',
+    'Resultado YTD (%)',
     'MWR',
     'TWR',
     'CAGR',
     'PER',
     'EPS',
+    'MN200',
     'MN1000',
     'Tipo',
     'Estado'
@@ -690,8 +964,9 @@ column_order = [
 
 # Filtrar solo las columnas que existen
 existing_cols = [col for col in column_order if col in df_filtered.columns]
-# Añadir columnas que no están en el orden pero existen en el DataFrame
-remaining_cols = [col for col in df_filtered.columns if col not in existing_cols]
+# Añadir columnas que no están en el orden pero existen en el DataFrame (excluyendo auxiliares)
+cols_to_exclude = ['Fecha de adquisición (original)']  # Columnas auxiliares internas
+remaining_cols = [col for col in df_filtered.columns if col not in existing_cols and col not in cols_to_exclude]
 final_column_order = existing_cols + remaining_cols
 
 # Reordenar
@@ -860,6 +1135,26 @@ function(params) {
 }
 """)
 
+mn200_style = JsCode("""
+function(params) {
+    if (params.value === null || params.value === undefined || params.data['Actual unitario (€)'] === null) {
+        return null;
+    }
+    
+    let mn200 = params.value;
+    let current_price = params.data['Actual unitario (€)']; 
+    
+    if (current_price === null || current_price === undefined) return null;
+    
+    if (current_price > mn200) {
+        return {'color': '#dc3545', 'fontWeight': 'bold'};
+    } else if (current_price < mn200) {
+        return {'color': '#28a745', 'fontWeight': 'bold'};
+    }
+    return null;
+}
+""")
+
 # Configurar columnas numéricas
 
 
@@ -872,6 +1167,19 @@ gb.configure_column("Resultado (%)",
                     cellStyle=color_cell_style,
                     width=130)
 
+# Configurar Resultado YTD (valor en €)
+gb.configure_column("Resultado YTD", 
+                    type=["numericColumn", "numberColumnFilter"], 
+                    valueFormatter=currency_formatter, 
+                    width=140)
+
+# Configurar Resultado YTD (%) con colores condicionales
+gb.configure_column("Resultado YTD (%)", 
+                    type=["numericColumn", "numberColumnFilter"], 
+                    valueFormatter=percent_formatter, 
+                    cellStyle=color_cell_style,
+                    width=140)
+
 # Configurar Métricas de Rentabilidad
 gb.configure_column("MWR", type=["numericColumn", "numberColumnFilter"], valueFormatter=percent_formatter, width=110)
 gb.configure_column("TWR", type=["numericColumn", "numberColumnFilter"], valueFormatter=percent_formatter, width=110)
@@ -880,6 +1188,12 @@ gb.configure_column("CAGR", type=["numericColumn", "numberColumnFilter"], valueF
 # Configurar nuevas columnas
 gb.configure_column("PER", type=["numericColumn", "numberColumnFilter"], valueFormatter=integer_formatter, width=100)
 gb.configure_column("EPS", type=["numericColumn", "numberColumnFilter"], valueFormatter=percent_1_decimal_formatter, width=100)
+gb.configure_column("MN200", 
+                    type=["numericColumn", "numberColumnFilter"], 
+                    valueFormatter=currency_formatter, 
+                    cellStyle=mn200_style,
+                    headerName="MN200 (EUR)",
+                    width=140)
 gb.configure_column("MN1000", 
                     type=["numericColumn", "numberColumnFilter"], 
                     valueFormatter=currency_formatter, 
@@ -910,8 +1224,8 @@ gridOptions = gb.build()
 grid_response = AgGrid(
     df_filtered,
     gridOptions=gridOptions,
-    update_mode=GridUpdateMode.VALUE_CHANGED, 
-    data_return_mode='AS_INPUT', 
+    update_mode=GridUpdateMode.MODEL_CHANGED,  # Captura filtros y cambios
+    data_return_mode='FILTERED_AND_SORTED', 
     fit_columns_on_grid_load=False,
     enable_enterprise_modules=False,
     height=500,
@@ -920,7 +1234,147 @@ grid_response = AgGrid(
     allow_unsafe_jscode=True
 )
 
+# df_edited contiene las filas filtradas en AgGrid (puede estar paginado)
 df_edited = grid_response['data']
+
+# -----------------------------------------------------------------------------
+# Botón de descarga Excel
+# -----------------------------------------------------------------------------
+def convert_df_to_excel(df):
+    """Convierte DataFrame a bytes de Excel para descarga."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        df.to_excel(writer, index=False, sheet_name='Rentabilidad')
+    return output.getvalue()
+
+# Preparar datos para descarga (usando df_filtered = todas las filas filtradas por sidebar)
+excel_data = convert_df_to_excel(df_filtered)
+
+col_btn1, col_btn2, col_btn3 = st.columns([1, 1, 2])
+with col_btn1:
+    st.download_button(
+        label="📥 Descargar Excel",
+        data=excel_data,
+        file_name=f"rentabilidad_{today.strftime('%Y%m%d')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        help=f"Descarga las {len(df_filtered)} posiciones filtradas en formato Excel"
+    )
+with col_btn2:
+    st.caption(f"📋 {len(df_filtered)} posiciones")
+
+# -----------------------------------------------------------------------------
+# Expander de depuración: mostrar tabla original
+# -----------------------------------------------------------------------------
+with st.expander("🔍 Ver datos originales (depuración)", expanded=False):
+    st.caption(f"Total de filas en df_filtered (después de filtros sidebar): **{len(df_filtered)}**")
+    st.caption(f"Total de filas en df_edited (devueltas por AgGrid): **{len(df_edited)}**")
+    st.dataframe(df_filtered, use_container_width=True, height=300)
+
+# -----------------------------------------------------------------------------
+# Tabla de Resumen/Totales (usando df_edited - filas visibles en la tabla)
+# -----------------------------------------------------------------------------
+st.markdown("### 📊 Resumen de Totales (filtrado)")
+st.caption(f"📋 Basado en **{len(df_edited)}** posiciones visibles en la tabla")
+
+# Calcular totales sobre las filas visibles en AgGrid (después de todos los filtros)
+if not df_edited.empty and len(df_edited) > 0:
+    # Separar abiertas y cerradas para cálculos correctos
+    df_abiertas_filt = df_edited[df_edited["Estado"] == "Abierta"] if "Estado" in df_edited.columns else df_edited
+    df_cerradas_filt = df_edited[df_edited["Estado"] == "Cerrada"] if "Estado" in df_edited.columns else pd.DataFrame()
+    
+    # Totales de valores monetarios
+    total_valor_adq = pd.to_numeric(df_edited["Valor de adquisición"], errors='coerce').sum()
+    total_valor_venta = pd.to_numeric(df_cerradas_filt["Valor de venta"], errors='coerce').sum() if not df_cerradas_filt.empty else 0
+    
+    # Valor Actual: solo posiciones ABIERTAS (las cerradas ya no tienen "valor actual" relevante)
+    total_precio_actual_abiertas = pd.to_numeric(df_abiertas_filt["Precio Actual"], errors='coerce').sum() if not df_abiertas_filt.empty else 0
+    # Para el cálculo de resultado total, usamos todos
+    total_precio_actual = pd.to_numeric(df_edited["Precio Actual"], errors='coerce').sum()
+    
+    total_resultado = pd.to_numeric(df_edited["Resultado"], errors='coerce').sum()
+    total_resultado_ytd = pd.to_numeric(df_edited["Resultado YTD"], errors='coerce').sum()
+    
+    # Valor de adquisición solo de abiertas (para mostrar en valoraciones)
+    total_valor_adq_abiertas = pd.to_numeric(df_abiertas_filt["Valor de adquisición"], errors='coerce').sum() if not df_abiertas_filt.empty else 0
+    
+    # Calcular porcentajes correctamente (sobre los totales, no sumando %)
+    resultado_pct_total = (total_resultado / total_valor_adq * 100) if total_valor_adq != 0 else 0.0
+    
+    # Para Resultado YTD %, necesitamos el valor al inicio del año
+    # Aproximación: usar Precio Actual - Resultado YTD como base
+    total_valor_inicio_ytd = total_precio_actual - total_resultado_ytd
+    resultado_ytd_pct_total = (total_resultado_ytd / total_valor_inicio_ytd * 100) if total_valor_inicio_ytd != 0 else 0.0
+    
+    # Número de posiciones
+    num_posiciones = len(df_edited)
+    num_abiertas = len(df_abiertas_filt)
+    num_cerradas = len(df_cerradas_filt)
+    
+    # Colores para resultados
+    color_resultado = "#28a745" if total_resultado >= 0 else "#dc3545"
+    color_resultado_ytd = "#28a745" if total_resultado_ytd >= 0 else "#dc3545"
+    
+    # Mostrar en columnas
+    col1, col2, col3 = st.columns([1, 1, 2])
+    
+    with col1:
+        st.markdown(f"""
+        <div style="background: linear-gradient(135deg, {COLORS['card_bg']}, #F8FAFC); 
+                    padding: 1.2rem; border-radius: 12px; border: 1px solid {COLORS['card_border']};">
+            <h4 style="color: {COLORS['text_primary']}; margin: 0 0 1rem 0;">📈 Posiciones</h4>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+                <span style="color: {COLORS['text_muted']};">Totales:</span>
+                <span style="color: {COLORS['text_primary']}; font-weight: 600;">{num_posiciones}</span>
+            </div>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+                <span style="color: {COLORS['text_muted']};">Abiertas:</span>
+                <span style="color: #28a745; font-weight: 600;">{num_abiertas}</span>
+            </div>
+            <div style="display: flex; justify-content: space-between;">
+                <span style="color: {COLORS['text_muted']};">Cerradas:</span>
+                <span style="color: #6c757d; font-weight: 600;">{num_cerradas}</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+    
+    with col2:
+        st.markdown(f"""
+        <div style="background: linear-gradient(135deg, {COLORS['card_bg']}, #F8FAFC); 
+                    padding: 1.2rem; border-radius: 12px; border: 1px solid {COLORS['card_border']};">
+            <h4 style="color: {COLORS['text_primary']}; margin: 0 0 1rem 0;">💰 Resultados</h4>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+                <span style="color: {COLORS['text_muted']};">Total:</span>
+                <span style="color: {color_resultado}; font-weight: 600;">{total_resultado:,.0f} € ({resultado_pct_total:,.1f}%)</span>
+            </div>
+            <div style="display: flex; justify-content: space-between;">
+                <span style="color: {COLORS['text_muted']};">YTD {today.year}:</span>
+                <span style="color: {color_resultado_ytd}; font-weight: 600;">{total_resultado_ytd:,.0f} € ({resultado_ytd_pct_total:,.1f}%)</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+    
+    with col3:
+        st.markdown(f"""
+        <div style="background: linear-gradient(135deg, {COLORS['card_bg']}, #F8FAFC); 
+                    padding: 1.2rem; border-radius: 12px; border: 1px solid {COLORS['card_border']};">
+            <h4 style="color: {COLORS['text_primary']}; margin: 0 0 1rem 0;">📊 Valoraciones (Abiertas)</h4>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+                <span style="color: {COLORS['text_muted']};">Coste Adquisición:</span>
+                <span style="color: {COLORS['text_primary']}; font-weight: 600;">{total_valor_adq_abiertas:,.0f} €</span>
+            </div>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+                <span style="color: {COLORS['text_muted']};">Valor Actual:</span>
+                <span style="color: {COLORS['primary_light']}; font-weight: 600;">{total_precio_actual_abiertas:,.0f} €</span>
+            </div>
+            <div style="display: flex; justify-content: space-between; border-top: 1px solid {COLORS['card_border']}; padding-top: 0.5rem; margin-top: 0.25rem;">
+                <span style="color: {COLORS['text_muted']}; font-size: 0.85em;">Cerradas (Venta):</span>
+                <span style="color: {COLORS['text_secondary']}; font-weight: 500; font-size: 0.85em;">{total_valor_venta:,.0f} €</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+else:
+    st.info("No hay datos para mostrar. Ajusta los filtros.")
 
 # Recuperar tipos de datos correctos (especialmente fechas) tras edición en AgGrid
 # AgGrid devuelve todo como strings o números simples, las fechas vienen como strings
@@ -1519,25 +1973,87 @@ with tab4:
                     # No, eso haría lenta la carga. Respetemos el periodo solicitado.
                     
                     hist["SMA_1000"] = hist["Close"].rolling(window=1000).mean()
+                    hist["SMA_200"] = hist["Close"].rolling(window=200).mean()
                     hist["SMA_100"] = hist["Close"].rolling(window=100).mean()
                     
-                    # Gráfico de Precio y SMA
-                    fig_price = go.Figure()
-                    fig_price.add_trace(go.Scatter(x=hist.index, y=hist["Close"], mode='lines', name='Precio Cierre'))
+                    # Crear subplot con eje X compartido (precio arriba, volumen abajo)
+                    has_volume = "Volume" in hist.columns and not hist["Volume"].isnull().all()
                     
-                    # Añadir SMA 100 (siempre debería tener datos si hay suficiente historia)
+                    if has_volume:
+                        fig_combined = make_subplots(
+                            rows=2, cols=1,
+                            shared_xaxes=True,
+                            vertical_spacing=0.03,
+                            row_heights=[0.75, 0.25],
+                            subplot_titles=(f"Evolución Precio {selected_ticker_eval} ({selected_period_label})", "Volumen")
+                        )
+                    else:
+                        fig_combined = make_subplots(rows=1, cols=1)
+                    
+                    # Gráfico de Precio y SMA (fila 1)
+                    fig_combined.add_trace(
+                        go.Scatter(x=hist.index, y=hist["Close"], mode='lines', name='Precio Cierre'),
+                        row=1, col=1
+                    )
+                    
+                    # Añadir SMA 100
                     if not hist["SMA_100"].isnull().all():
-                        fig_price.add_trace(go.Scatter(x=hist.index, y=hist["SMA_100"], mode='lines', name='Media 100 sesiones', line=dict(color='blue', width=2)))
+                        fig_combined.add_trace(
+                            go.Scatter(x=hist.index, y=hist["SMA_100"], mode='lines', name='Media 100 sesiones', line=dict(color='blue', width=1.5)),
+                            row=1, col=1
+                        )
+                    
+                    # Añadir SMA 200
+                    if not hist["SMA_200"].isnull().all():
+                        fig_combined.add_trace(
+                            go.Scatter(x=hist.index, y=hist["SMA_200"], mode='lines', name='Media 200 sesiones', line=dict(color='purple', width=2)),
+                            row=1, col=1
+                        )
                     
                     # Solo añadir SMA 1000 si tiene datos válidos
                     if not hist["SMA_1000"].isnull().all():
-                        fig_price.add_trace(go.Scatter(x=hist.index, y=hist["SMA_1000"], mode='lines', name='Media 1000 sesiones', line=dict(color='orange', width=2)))
+                        fig_combined.add_trace(
+                            go.Scatter(x=hist.index, y=hist["SMA_1000"], mode='lines', name='Media 1000 sesiones', line=dict(color='orange', width=2)),
+                            row=1, col=1
+                        )
                     else:
                         if selected_period in ["1y", "3y"]:
                             st.caption("⚠️ La media móvil de 1000 sesiones requiere al menos 4 años de datos históricos. Selecciona un periodo mayor para visualizarla.")
                     
-                    fig_price.update_layout(title=f"Evolución Precio {selected_ticker_eval} ({selected_period_label})", xaxis_title="Fecha", yaxis_title="Precio")
-                    st.plotly_chart(fig_price, use_container_width=True)
+                    # Gráfico de Volumen (fila 2) - barras coloreadas
+                    if has_volume:
+                        colors = ['#28a745' if hist['Close'].iloc[i] >= hist['Open'].iloc[i] else '#dc3545' 
+                                  for i in range(len(hist))]
+                        
+                        fig_combined.add_trace(
+                            go.Bar(
+                                x=hist.index, 
+                                y=hist["Volume"],
+                                marker_color=colors,
+                                name='Volumen',
+                                opacity=0.7,
+                                showlegend=False
+                            ),
+                            row=2, col=1
+                        )
+                    
+                    # Configurar layout
+                    fig_combined.update_layout(
+                        height=600 if has_volume else 400,
+                        xaxis_rangeslider_visible=False,
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                        margin=dict(t=60, b=20)
+                    )
+                    
+                    # Etiquetas de ejes
+                    fig_combined.update_yaxes(title_text="Precio", row=1, col=1)
+                    if has_volume:
+                        fig_combined.update_yaxes(title_text="Volumen", row=2, col=1)
+                        fig_combined.update_xaxes(title_text="Fecha", row=2, col=1)
+                    else:
+                        fig_combined.update_xaxes(title_text="Fecha", row=1, col=1)
+                    
+                    st.plotly_chart(fig_combined, use_container_width=True)
                     
                     # Datos Fundamentales
                     info = ticker_obj.info

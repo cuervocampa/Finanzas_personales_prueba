@@ -14,12 +14,30 @@ def search_yahoo_symbol(query: str) -> str:
     Busca en la API de Yahoo Finance el símbolo más probable para una query dada.
     Ej: "DGE LON" -> "DGE.L"
     """
+    results = search_yahoo_symbols(query, max_results=1, only_equity=False)
+    if results:
+        return results[0]["symbol"]
+    return None
+
+
+@st.cache_data(show_spinner=False)
+def search_yahoo_symbols(query: str, max_results: int = 50, only_equity: bool = True) -> list:
+    """
+    Busca en la API de Yahoo Finance múltiples símbolos para una query dada.
+    Devuelve una lista de diccionarios con: symbol, name, exchange, type
+    
+    Args:
+        query: Texto a buscar
+        max_results: Número máximo de resultados a devolver
+        only_equity: Si es True, solo devuelve acciones (EQUITY), excluyendo ETFs, fondos, índices, etc.
+    """
     url = "https://query2.finance.yahoo.com/v1/finance/search"
+    # Pedimos más resultados de los necesarios para poder filtrar después
     params = {
         "q": query,
-        "quotesCount": 1,
+        "quotesCount": max_results * 2 if only_equity else max_results,  # Pedir el doble para tener margen al filtrar
         "newsCount": 0,
-        "enableFuzzyQuery": False,
+        "enableFuzzyQuery": True,
         "quotesQueryId": "tss_match_phrase_query"
     }
     headers = {
@@ -27,14 +45,37 @@ def search_yahoo_symbol(query: str) -> str:
     }
     
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=5)
+        r = requests.get(url, params=params, headers=headers, timeout=10)
         data = r.json()
-        if "quotes" in data and len(data["quotes"]) > 0:
-            return data["quotes"][0]["symbol"]
+        results = []
+        if "quotes" in data:
+            for quote in data["quotes"]:
+                quote_type = quote.get("quoteType", "")
+                
+                # Filtrar valores si se especifica (excluir tipos que NO son valores)
+                # Usamos exclusión en lugar de inclusión para capturar acciones que Yahoo no categoriza bien
+                excluded_types = ["ETF", "INDEX", "FUTURE", "CURRENCY", "CRYPTOCURRENCY", "OPTION"]
+                if only_equity and quote_type in excluded_types:
+                    continue
+                
+                result = {
+                    "symbol": quote.get("symbol", ""),
+                    "name": quote.get("shortname") or quote.get("longname") or "",
+                    "exchange": quote.get("exchange", ""),
+                    "exchange_display": quote.get("exchDisp", quote.get("exchange", "")),
+                    "type": quote_type,
+                }
+                results.append(result)
+                
+                # Limitar al máximo solicitado
+                if len(results) >= max_results:
+                    break
+                    
+        return results
     except Exception:
         pass
     
-    return None
+    return []
 
 
 @st.cache_data(show_spinner=False)
@@ -97,7 +138,7 @@ def resolve_yahoo_ticker(ticker: str, mercado: str, tipo: str, moneda: str = Non
             ".L": ["LOND", "LSE", "UK", "LONDRES", "LON"],
             ".PA": ["PAR", "PARIS", "FRANCIA", "EPA"],
             ".AS": ["AMS", "AMSTERDAM", "HOLANDA"],
-            ".DE": ["XETRA", "GER", "DE", "ALEMANIA", "FRANKFURT", "FRA"],
+            ".DE": ["XETRA", "GER", "DE", "ALEMANIA", "FRANKFURT", "FRA", "ETR"],
             ".MI": ["MIL", "MILAN", "ITALIA", "BIT"],
             ".TO": ["TSE", "TORONTO", "CAN", "CANADA"],
             "": ["NASDAQ", "NYSE", "US", "USA"] # Explicitly no suffix
