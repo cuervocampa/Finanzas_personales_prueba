@@ -1,0 +1,29 @@
+# Backend FastAPI - Finanzas Personales
+# Instalar con: pip install -r requirements.txt
+
+# Framework Web
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+python-multipart>=0.0.6
+
+# Validación y Serialización
+pydantic>=2.5.0
+
+# Base de Datos
+# SQLite3 viene incluido en Python
+
+# Análisis de Datos
+pandas>=2.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+
+# Yahoo Finance
+yfinance>=0.2.36
+requests>=2.31.0
+
+# Manejo de Excel
+openpyxl>=3.1.2
+xlrd>=2.0.1
+
+# Utilidades
+python-dateutil>=2.8.2
