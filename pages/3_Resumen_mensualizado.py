@@ -5,10 +5,12 @@ import io
 import plotly.express as px
 import plotly.graph_objects as go
 from st_aggrid import AgGrid, GridOptionsBuilder, GridUpdateMode, JsCode
+from datetime import date
 
 from src.db import get_connection, init_db
 from src.config import TABLE_MOVIMIENTOS
 from src.styles import get_monarch_css, COLORS, get_section_header_html, get_kpi_card_html, apply_chart_theme, format_currency, vertical_space
+from src.portfolio import get_posiciones_from_db, calculate_period_pnl
 
 
 st.set_page_config(
@@ -40,6 +42,7 @@ CUENTAS_EFECTIVO = {
     "TRADE_REPUBLIC - Trade republic": ("TRADE_REPUBLIC", "Trade republic"),
     "COINBASE - Coinbase": ("COINBASE", "Coinbase"),
     "IB - Interactive Brokers": ("IB", "Interactive Brokers"),
+    "MYINVESTOR - Cuenta efectivo": ("MY", "Mynvestor"),
 }
 
 # Cuentas de valores para el bloque "Valores"
@@ -49,6 +52,7 @@ CUENTAS_VALORES = {
     "SELFBANK - Valores": ("SELFBANK", "VALORES"),
     "ING - Valores": ("ING", "VALORES"),
     "IB - Valores": ("IB", "VALORES"),
+    "MYINVESTOR - Valores": ("MY", "VALORES"),
     "BILLETERA - Criptos": ("BILLETERA", "Cripto"),
     "COINBASE - Criptos": ("COINBASE", "Cripto"),
 }
@@ -82,8 +86,14 @@ CATEGORIAS_GASTOS_DIARIOS = [
 ]
 
 # Categorías para el bloque de gastos extraordinarios
-CATEGORIAS_GASTOS_EXTRA = [
+# Agrupación: Gastos financieros (contiene Hipoteca)
+CATEGORIAS_GASTOS_FINANCIEROS = [
     "Hipoteca",
+]
+
+# Agrupación: Gastos extraordinarios (otros gastos no recurrentes)
+CATEGORIAS_OTROS_GASTOS_EXTRA = [
+    "Otros gastos extraordinarios",
 ]
 
 # Nombres de categorías para "Otros ingresos" (ajusta si en tu BBDD se llaman distinto)
@@ -482,13 +492,8 @@ def calcular_bloque_gastos_diarios(df: pd.DataFrame, periodos, col_labels, freq=
 
 
 def calcular_bloque_gastos_extra(df: pd.DataFrame, periodos, col_labels, freq="M"):
-    """Devuelve filas para el bloque de Gastos extraordinarios (suma por periodo)."""
+    """Devuelve filas para los bloques de Gastos financieros y Gastos extraordinarios (suma por periodo)."""
     filas = []
-
-    fila_titulo = {"bloque": "Gastos extraordinarios", "linea": "Gastos extraordinarios"}
-    for col in col_labels:
-        fila_titulo[col] = np.nan
-    filas.append(fila_titulo)
 
     if not df.empty:
         df2 = df.copy()
@@ -496,9 +501,50 @@ def calcular_bloque_gastos_extra(df: pd.DataFrame, periodos, col_labels, freq="M
     else:
         df2 = pd.DataFrame(columns=["fecha", "importe", "periodo", "categoria"])
 
-    filas_categorias = []
+    # ============================================
+    # BLOQUE 1: GASTOS FINANCIEROS (contiene Hipoteca)
+    # ============================================
+    fila_titulo_fin = {"bloque": "Gastos financieros", "linea": "Gastos financieros"}
+    for col in col_labels:
+        fila_titulo_fin[col] = np.nan
+    filas.append(fila_titulo_fin)
 
-    for categoria in CATEGORIAS_GASTOS_EXTRA:
+    filas_financieros = []
+    for categoria in CATEGORIAS_GASTOS_FINANCIEROS:
+        if not df2.empty:
+            df_cat = df2[df2["categoria"] == categoria]
+            s = df_cat.groupby("periodo")["importe"].sum() if not df_cat.empty else pd.Series()
+        else:
+            s = pd.Series()
+
+        fila = {"bloque": "Gastos financieros", "linea": categoria}
+        for p, col in zip(periodos, col_labels):
+            valor = s.get(p, 0.0)
+            fila[col] = float(valor)
+        filas.append(fila)
+        filas_financieros.append(fila)
+
+    # Fila "Total gastos financieros"
+    fila_total_fin = {"bloque": "Gastos financieros", "linea": "Total gastos financieros"}
+    for col in col_labels:
+        suma = 0.0
+        for fila_cat in filas_financieros:
+            valor = fila_cat.get(col, 0.0)
+            if pd.notna(valor):
+                suma += float(valor)
+        fila_total_fin[col] = suma
+    filas.append(fila_total_fin)
+
+    # ============================================
+    # BLOQUE 2: GASTOS EXTRAORDINARIOS (otros gastos no recurrentes)
+    # ============================================
+    fila_titulo_extra = {"bloque": "Gastos extraordinarios", "linea": "Gastos extraordinarios"}
+    for col in col_labels:
+        fila_titulo_extra[col] = np.nan
+    filas.append(fila_titulo_extra)
+
+    filas_extraordinarios = []
+    for categoria in CATEGORIAS_OTROS_GASTOS_EXTRA:
         if not df2.empty:
             df_cat = df2[df2["categoria"] == categoria]
             s = df_cat.groupby("periodo")["importe"].sum() if not df_cat.empty else pd.Series()
@@ -510,18 +556,18 @@ def calcular_bloque_gastos_extra(df: pd.DataFrame, periodos, col_labels, freq="M
             valor = s.get(p, 0.0)
             fila[col] = float(valor)
         filas.append(fila)
-        filas_categorias.append(fila)
+        filas_extraordinarios.append(fila)
 
     # Fila "Total gastos extraordinarios"
-    fila_total = {"bloque": "Gastos extraordinarios", "linea": "Total gastos extraordinarios"}
+    fila_total_extra = {"bloque": "Gastos extraordinarios", "linea": "Total gastos extraordinarios"}
     for col in col_labels:
         suma = 0.0
-        for fila_cat in filas_categorias:
+        for fila_cat in filas_extraordinarios:
             valor = fila_cat.get(col, 0.0)
             if pd.notna(valor):
                 suma += float(valor)
-        fila_total[col] = suma
-    filas.append(fila_total)
+        fila_total_extra[col] = suma
+    filas.append(fila_total_extra)
 
     return filas
 
@@ -580,6 +626,8 @@ def calcular_bloque_metricas(filas_previas: list, col_labels):
       - % Ingresos pasivos
       - Gastos fijos
       - Gastos variables
+      - Gastos extraordinarios (financieros + otros extraordinarios)
+      - Gastos totales (fijos + variables + extraordinarios)
     """
     filas = []
     fila_titulo = {"bloque": "Métricas periodo", "linea": "Métricas periodo"}
@@ -609,15 +657,22 @@ def calcular_bloque_metricas(filas_previas: list, col_labels):
     fila_pct_pasivos = {"bloque": "Métricas periodo", "linea": "% Ingresos pasivos"}
     fila_fijos = {"bloque": "Métricas periodo", "linea": "Gastos fijos"}
     fila_variables = {"bloque": "Métricas periodo", "linea": "Gastos variables"}
+    fila_extraordinarios = {"bloque": "Métricas periodo", "linea": "Gastos extraordinarios"}
+    fila_totales = {"bloque": "Métricas periodo", "linea": "Gastos totales"}
 
     for col in col_labels:
         ingresos = get_val("Total ingresos", col)
         gastos_diarios = get_val("Total gastos diarios", col)
+        gastos_financieros = get_val("Total gastos financieros", col)
         gastos_extra = get_val("Total gastos extraordinarios", col)
         ingresos_pasivos = get_val("Total ingresos pasivos", col)
         
+        # Gastos extraordinarios totales = financieros + otros extraordinarios
+        gastos_extraordinarios_total = gastos_financieros + gastos_extra
+        fila_extraordinarios[col] = gastos_extraordinarios_total
+        
         # Ahorro sobre sueldo: Ingresos - Gastos (gastos son negativos, así que sumamos)
-        ahorro_sueldo = ingresos + gastos_diarios + gastos_extra
+        ahorro_sueldo = ingresos + gastos_diarios + gastos_extraordinarios_total
         fila_ahorro_sueldo[col] = ahorro_sueldo
         
         # Total ahorro líquido: Ahorro sobre sueldo + Ingresos pasivos
@@ -632,10 +687,15 @@ def calcular_bloque_metricas(filas_previas: list, col_labels):
         variables = gastos_diarios - fijos
         fila_variables[col] = variables
         
-        # Tasa ahorro: (1 - (-Total gastos diarios - Total gastos extraordinarios) / Total Ingresos) * 100
-        # Nota: gastos son negativos en la BBDD, por eso usamos -gastos_diarios y -gastos_extra
+        # Gastos totales = fijos + variables + extraordinarios
+        # Nota: fijos y variables son negativos, extraordinarios también
+        gastos_totales = fijos + variables + gastos_extraordinarios_total
+        fila_totales[col] = gastos_totales
+        
+        # Tasa ahorro: (1 - (-Total gastos) / Total Ingresos) * 100
+        # Nota: gastos son negativos en la BBDD
         if ingresos != 0:
-            tasa = 1 - ((-gastos_diarios - gastos_extra) / ingresos)
+            tasa = 1 - ((-gastos_diarios - gastos_extraordinarios_total) / ingresos)
         else:
             tasa = 0.0
         fila_tasa[col] = tasa * 100
@@ -654,7 +714,9 @@ def calcular_bloque_metricas(filas_previas: list, col_labels):
         fila_tasa, 
         fila_pct_pasivos, 
         fila_fijos, 
-        fila_variables
+        fila_variables,
+        fila_extraordinarios,
+        fila_totales
     ])
     return filas
 
@@ -818,11 +880,12 @@ def calcular_bloque_resumen_patrimonial(filas_previas: list, col_labels, df_mov:
 GRUPOS_INVERSION = {
     "INDEXA - Indexados": [("INDEXA", "INDEXADOS")],
     "INBESTME - Indexados": [("INBESTME", "INDEXADOS")],
-    "SELFBANK - Valores": [("SELFBANK", "VALORES")],
-    "ING - Valores": [("ING", "VALORES")],
-    "IB - Valores": [("IB", "VALORES")],
+    "SELFBANK - Valores": [("SELFBANK", "VALORES"), ("SELFBANK", "Cuenta bolsa")],
+    "ING - Valores": [("ING", "VALORES"), ("ING", "Broker ING")],
+    "IB - Valores": [("IB", "VALORES"), ("IB", "Interactive Brokers")],
+    "MYINVESTOR - Valores": [("MY", "VALORES"), ("MY", "Mynvestor")],
     "BILLETERA - Criptos": [("BILLETERA", "Cripto")],
-    "COINBASE - Criptos": [("COINBASE", "Cripto")],
+    "COINBASE - Criptos": [("COINBASE", "Cripto"), ("COINBASE", "Coinbase")],
 }
 
 def calcular_bloque_pyg_inversiones(df: pd.DataFrame, periodos, col_labels, freq="M"):
@@ -887,13 +950,24 @@ def calcular_bloque_pyg_inversiones(df: pd.DataFrame, periodos, col_labels, freq
         .last()
     )
     
-    # Flujos GENERALES (para Indexados)
+    # Flujos GENERALES (Net Flows: Aportaciones - Retiradas)
+    # EXCLUIR movimientos internos que no son capital flow (compra/venta activos, dividendos, etc)
+    # Palabras clave a EXCLUIR para calcular "Net New Money":
+    non_flow_keywords = ["COMPRA", "VENTA", "DIVIDENDO", "INTERES", "VALORACI", "SALDO", "CUSTODIA", "COMISION", "IMPUESTO", "CANJE", "CUPON"]
+    
+    def is_non_flow(mov_str):
+        m = str(mov_str).upper()
+        return any(k in m for k in non_flow_keywords)
+        
+    mask_non_flow = df_inv["movimiento"].apply(is_non_flow)
+    df_flujos_source = df_inv[~mask_non_flow]
+
     df_flujos = (
-        df_inv.groupby(["entidad", "cuenta", "periodo"], as_index=False)["importe"]
+        df_flujos_source.groupby(["entidad", "cuenta", "periodo"], as_index=False)["importe"]
         .sum()
     )
 
-    # Compras (para Valores/Criptos)
+    # Compras (para Valores/Criptos legacy logic - aunque ahora usaremos flujos principalmente)
     # Filtramos por movimiento="Compra" (case insensitive por si acaso)
     mask_compras = df_inv["movimiento"].astype(str).str.upper() == "COMPRA"
     df_compras = (
@@ -902,7 +976,7 @@ def calcular_bloque_pyg_inversiones(df: pd.DataFrame, periodos, col_labels, freq
         .sum()
     )
 
-    # Ventas (para Valores/Criptos)
+    # Ventas (para Valores/Criptos legacy logic)
     mask_ventas = df_inv["movimiento"].astype(str).str.upper() == "VENTA"
     df_ventas = (
         df_inv[mask_ventas]
@@ -942,7 +1016,7 @@ def calcular_bloque_pyg_inversiones(df: pd.DataFrame, periodos, col_labels, freq
         else:
             cache_saldos[(ent, cta)] = pd.Series(0.0, index=full_period_range)
             
-        # Flujos (Indexados)
+        # Flujos (Net New Money filtered)
         mask_f = (df_flujos["entidad"] == ent_upper) & (df_flujos["cuenta"] == cta_upper)
         df_f = df_flujos[mask_f].set_index("periodo")["importe"].sort_index()
         cache_flujos[(ent, cta)] = df_f.reindex(full_period_range, fill_value=0.0)
@@ -964,9 +1038,16 @@ def calcular_bloque_pyg_inversiones(df: pd.DataFrame, periodos, col_labels, freq
         # Determinar lógica de cálculo por tipo:
         # - INDEXADOS y CRIPTOS: usan Flujos Netos (PyG = V_final - V_inicial - Flujos)
         # - VALORES: usan Compras/Ventas separadas (PyG = V_final - V_inicial - Compras + Ventas)
+        #   PERO si agrupamos cuenta efectivo + valores, SIEMPRE usamos lógica de Flujos Netos (Aportaciones).
+        
         es_indexado = any("INDEXADOS" in cta.upper() for (ent, cta) in cuentas_tuplas)
         es_cripto = any("CRIPTO" in cta.upper() for (ent, cta) in cuentas_tuplas)
-        usa_flujos = es_indexado or es_cripto
+        
+        # Brokers con cuenta efectivo + valores
+        ent_upper = nombre_entidad.upper()
+        es_broker_completo = any(x in ent_upper for x in ["MYINVESTOR", "IB", "ING", "SELFBANK"])
+        
+        usa_flujos = es_indexado or es_cripto or es_broker_completo
         
         # target_tuples ya son las tuplas directamente
         target_tuples = cuentas_tuplas
@@ -1025,6 +1106,178 @@ def calcular_bloque_pyg_inversiones(df: pd.DataFrame, periodos, col_labels, freq
 
     return filas
 
+def calcular_bloque_pyg_desde_cartera(df_mov: pd.DataFrame, periodos, col_labels, freq="M"):
+    """
+    Calcula el bloque PyG Inversiones combinando:
+    - VALORES y CRIPTOS: desde la tabla de posiciones (Cartera_JCC)
+    - INDEXADOS: desde movimientos (lógica de flujos)
+    
+    Agrupa por broker_exchange para mostrar el desglose.
+    """
+    filas = []
+    
+    # Fila de título
+    fila_titulo = {"bloque": "PyG Inversiones", "linea": "PyG Inversiones"}
+    for col in col_labels: 
+        fila_titulo[col] = np.nan
+    filas.append(fila_titulo)
+    
+    # =========================================================================
+    # PARTE 1: INDEXADOS (desde movimientos, lógica de flujos)
+    # =========================================================================
+    GRUPOS_INDEXADOS = {
+        "INDEXA - Indexados": [("INDEXA", "INDEXADOS")],
+        "INBESTME - Indexados": [("INBESTME", "INDEXADOS")],
+    }
+    
+    if not df_mov.empty:
+        df_inv = df_mov.copy()
+        df_inv["periodo"] = df_inv["fecha"].dt.to_period(freq)
+        df_inv["entidad"] = df_inv["entidad"].astype(str).str.upper().str.strip()
+        df_inv["cuenta"] = df_inv["cuenta"].astype(str).str.upper().str.strip()
+        
+        # Filtrar solo cuentas de indexados
+        mask_idx = df_inv["cuenta"].str.contains("INDEXADOS", na=False)
+        df_idx = df_inv[mask_idx].copy()
+        
+        if not df_idx.empty:
+            # Saldos
+            df_saldos = (
+                df_idx.sort_values("fecha")
+                .groupby(["entidad", "cuenta", "periodo"], as_index=False)["saldo"]
+                .last()
+            )
+            
+            # Flujos (todos los importes)
+            df_flujos = (
+                df_idx.groupby(["entidad", "cuenta", "periodo"], as_index=False)["importe"]
+                .sum()
+            )
+            
+            # Cache por cuenta
+            cache_saldos_idx = {}
+            cache_flujos_idx = {}
+            
+            all_idx_accounts = []
+            for cuentas in GRUPOS_INDEXADOS.values():
+                all_idx_accounts.extend(cuentas)
+            
+            for ent, cta in set(all_idx_accounts):
+                ent_upper = str(ent).upper()
+                cta_upper = str(cta).upper()
+                
+                # Saldos
+                mask_s = (df_saldos["entidad"] == ent_upper) & (df_saldos["cuenta"] == cta_upper)
+                df_s = df_saldos[mask_s].set_index("periodo")["saldo"].sort_index()
+                if not df_s.empty:
+                    min_p = min(df_s.index.min(), periodos[0])
+                    max_p = periodos[-1]
+                    rng = pd.period_range(min_p, max_p, freq=freq)
+                    s_ff = df_s.reindex(rng, method="ffill").fillna(0.0)
+                    cache_saldos_idx[(ent, cta)] = s_ff.reindex(periodos).fillna(0.0)
+                else:
+                    cache_saldos_idx[(ent, cta)] = pd.Series(0.0, index=periodos)
+                
+                # Flujos
+                mask_f = (df_flujos["entidad"] == ent_upper) & (df_flujos["cuenta"] == cta_upper)
+                df_f = df_flujos[mask_f].set_index("periodo")["importe"].sort_index()
+                cache_flujos_idx[(ent, cta)] = df_f.reindex(periodos, fill_value=0.0)
+            
+            # Calcular PyG para cada grupo de indexados
+            for nombre_grupo, cuentas_tuplas in GRUPOS_INDEXADOS.items():
+                fila = {"bloque": "PyG Inversiones", "linea": nombre_grupo}
+                
+                for i, p in enumerate(periodos):
+                    col = col_labels[i]
+                    
+                    if i == 0:
+                        fila[col] = np.nan
+                        continue
+                    
+                    p_actual = p
+                    p_anterior = periodos[i-1]
+                    
+                    pyg_total = 0.0
+                    for ent, cta in cuentas_tuplas:
+                        s_saldos = cache_saldos_idx.get((ent, cta))
+                        s_flujos = cache_flujos_idx.get((ent, cta))
+                        
+                        if s_saldos is None:
+                            continue
+                        
+                        v_final = s_saldos.get(p_actual, 0.0)
+                        v_inicial = s_saldos.get(p_anterior, 0.0)
+                        flujo = s_flujos.get(p_actual, 0.0) if s_flujos is not None else 0.0
+                        
+                        # PyG = (V_final - V_inicial) - Flujos
+                        pyg = (v_final - v_inicial) - flujo
+                        pyg_total += pyg
+                    
+                    fila[col] = pyg_total
+                
+                filas.append(fila)
+    
+    # =========================================================================
+    # PARTE 2: VALORES Y CRIPTOS (desde tabla de posiciones)
+    # =========================================================================
+    df_posiciones = get_posiciones_from_db()
+    
+    if not df_posiciones.empty:
+        # Agrupar por broker_exchange
+        brokers = df_posiciones['broker_exchange'].dropna().unique()
+        
+        for broker in sorted(brokers):
+            fila = {"bloque": "PyG Inversiones", "linea": f"{broker} - Cartera"}
+            df_broker = df_posiciones[df_posiciones['broker_exchange'] == broker]
+            
+            for i, p in enumerate(periodos):
+                col = col_labels[i]
+                
+                if i == 0:
+                    fila[col] = np.nan
+                    continue
+                
+                p_actual = p
+                p_anterior = periodos[i-1]
+                
+                # Convertir periodos a fechas
+                if freq == "M":
+                    period_end = p_actual.to_timestamp(how="end").date()
+                    period_start = p_anterior.to_timestamp(how="end").date()
+                else:  # freq == "Y"
+                    period_end = date(p_actual.year, 12, 31)
+                    period_start = date(p_anterior.year, 12, 31)
+                
+                # Calcular PyG del periodo para todas las posiciones de este broker
+                pyg_periodo = 0.0
+                for _, row in df_broker.iterrows():
+                    try:
+                        pyg = calculate_period_pnl(row, period_start, period_end)
+                        pyg_periodo += pyg
+                    except Exception:
+                        pass
+                
+                fila[col] = pyg_periodo
+            
+            filas.append(fila)
+    
+    # =========================================================================
+    # FILA TOTAL
+    # =========================================================================
+    fila_total = {"bloque": "PyG Inversiones", "linea": "Total PyG Inversiones"}
+    for col in col_labels:
+        suma = 0.0
+        for f in filas:
+            if f["linea"] == "PyG Inversiones": 
+                continue
+            val = f.get(col, np.nan)
+            if pd.notna(val): 
+                suma += val
+        fila_total[col] = suma
+    filas.append(fila_total)
+    
+    return filas
+
 def construir_resumen(
     df_mov: pd.DataFrame, start_ts: pd.Timestamp, end_ts: pd.Timestamp, freq: str
 ) -> pd.DataFrame:
@@ -1079,8 +1332,15 @@ def construir_resumen(
     # 5. Gastos extraordinarios (con rango expandido)
     filas_gastos_extra = calcular_bloque_gastos_extra(df_mov, periodos_expandido, col_labels_expandido, freq)
     
-    # 6. PyG Inversiones (NUEVO)
-    filas_pyg_inversiones = calcular_bloque_pyg_inversiones(df_mov, periodos_expandido, col_labels_expandido, freq)
+    # 6. PyG Inversiones
+    # Prioridad: usar tabla de posiciones si hay datos, sino usar lógica de movimientos
+    df_posiciones_check = get_posiciones_from_db()
+    if not df_posiciones_check.empty:
+        # Usar nueva lógica basada en Cartera_JCC
+        filas_pyg_inversiones = calcular_bloque_pyg_desde_cartera(df_mov, periodos_expandido, col_labels_expandido, freq)
+    else:
+        # Fallback: lógica antigua basada en movimientos
+        filas_pyg_inversiones = calcular_bloque_pyg_inversiones(df_mov, periodos_expandido, col_labels_expandido, freq)
 
     # Unimos todo para poder calcular el resumen patrimonial y métricas
     todas_filas = (
@@ -1325,10 +1585,10 @@ def main():
                     useGrouping: true
                 }).format(params.value) + ' %';
             }
-            // Resto de filas: formato numérico normal
+            // Resto de filas: formato numérico normal (2 decimales)
             return new Intl.NumberFormat('es-ES', { 
-                minimumFractionDigits: 0, 
-                maximumFractionDigits: 0,
+                minimumFractionDigits: 2, 
+                maximumFractionDigits: 2,
                 useGrouping: true
             }).format(params.value);
         }
@@ -1655,7 +1915,8 @@ def main():
                     height=400,
                     font=dict(family="Inter, sans-serif", size=12, color=COLORS["text_secondary"]),
                     paper_bgcolor=COLORS["card_bg"],
-                    plot_bgcolor=COLORS["card_bg"]
+                    plot_bgcolor=COLORS["card_bg"],
+                    separators=",."
                 )
                 st.plotly_chart(fig_pie, use_container_width=True)
                 
@@ -1693,7 +1954,8 @@ def main():
                         height=400,
                         font=dict(size=14),
                         title_x=0.5,
-                        title_y=0.95
+                        title_y=0.95,
+                        separators=",."
                     )
                     fig.update_xaxes(tickangle=-45, tickfont=dict(size=11))
                     
@@ -1803,7 +2065,7 @@ def main():
                 category_orders={"categoria_plot": selected_cats + ["Resto"]},
                 labels={"periodo_plot": "Año", "importe": "Euros", "categoria_plot": "Categoría"}
             )
-            fig_anual.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+            fig_anual.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), separators=",.")
             st.plotly_chart(fig_anual, use_container_width=True)
         else:
             st.info("No hay datos para mostrar.")
@@ -1829,7 +2091,7 @@ def main():
                 category_orders={"categoria_plot": selected_cats + ["Resto"]},
                 labels={"periodo_plot": "Mes", "importe": "Euros", "categoria_plot": "Categoría"}
             )
-            fig_mensual.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+            fig_mensual.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), separators=",.")
             st.plotly_chart(fig_mensual, use_container_width=True)
         else:
             st.info("No hay datos para mostrar.")
@@ -1975,7 +2237,8 @@ def main():
         # Ajustes generales de diseño
         fig.update_layout(
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            margin=dict(l=20, r=20, t=40, b=20)
+            margin=dict(l=20, r=20, t=40, b=20),
+            separators=",."
         )
         
         return fig
@@ -2048,7 +2311,8 @@ def main():
             "Ahorro sobre sueldo",
             "Total ingresos pasivos",
             "Gastos fijos",
-            "Gastos variables"
+            "Gastos variables",
+            "Gastos extraordinarios"
         ]
         
         data_rows = [f for f in filas_metricas if f["linea"] in series_deseadas]
@@ -2082,7 +2346,8 @@ def main():
             "Ahorro sobre sueldo": "#4CAF50", # Green
             "Total ingresos pasivos": "#FFC107", # Amber
             "Gastos fijos": "#D32F2F", # Red
-            "Gastos variables": "#FF9800" # Orange
+            "Gastos variables": "#FF9800", # Orange
+            "Gastos extraordinarios": "#9C27B0" # Purple
         }
 
         if mode == "Líneas (Tendencia)":
@@ -2098,7 +2363,7 @@ def main():
             fig.add_hline(y=0, line_color="black", line_width=1)
 
         elif mode == "Grid (Comparativa)":
-            fig = px.line(df_plot, x="periodo_plot", y="importe", color="linea", facet_col="linea", facet_col_wrap=2,
+            fig = px.line(df_plot, x="periodo_plot", y="importe", color="linea", facet_col="linea", facet_col_wrap=3,
                           color_discrete_map=color_map,
                           labels={"periodo_plot": label_periodo, "importe": "Euros", "linea": "Concepto"})
             fig.update_yaxes(matches="y", showticklabels=True)
@@ -2116,7 +2381,7 @@ def main():
             fig.add_hline(y=0, line_color="black", line_width=1)
 
         fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                          margin=dict(l=20, r=20, t=40, b=20), hovermode="x unified")
+                          margin=dict(l=20, r=20, t=40, b=20), hovermode="x unified", separators=",.")
         return fig
 
     with col_ahorro1:

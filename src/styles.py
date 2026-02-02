@@ -580,16 +580,22 @@ def apply_chart_theme(fig):
 
 
 def format_currency(value: float, symbol: str = "€", decimals: int = 0) -> str:
-    """Formatea un número como moneda."""
+    """Formatea un número como moneda (o solo número si symbol='')
+       - Usa punto para miles.
+       - Usa coma para decimales (si decimals > 0).
+       - No usa notación K/M.
+    """
     if value is None:
         return "—"
     try:
-        if abs(value) >= 1e6:
-            return f"{value/1e6:,.{decimals}f}M {symbol}"
-        elif abs(value) >= 1e3:
-            return f"{value/1e3:,.{decimals}f}K {symbol}"
-        else:
-            return f"{value:,.{decimals}f} {symbol}"
+        # Formato estándar python: coma=miles, punto=decimal
+        s = f"{value:,.{decimals}f}"
+        # Invertir separadores para formato europeo (ES): 
+        # , -> . y . -> ,
+        trans_table = s.maketrans(",.", ".,")
+        s = s.translate(trans_table)
+        
+        return f"{s} {symbol}"
     except:
         return "—"
 
@@ -599,7 +605,10 @@ def format_percent(value: float, decimals: int = 1) -> str:
     if value is None:
         return "—"
     try:
-        return f"{value:,.{decimals}f}%"
+        s = f"{value:,.{decimals}f}"
+        trans_table = s.maketrans(",.", ".,")
+        s = s.translate(trans_table)
+        return f"{s}%"
     except:
         return "—"
 

@@ -177,12 +177,15 @@ def get_daily_close_yahoo(ticker_yf: str, fecha: pd.Timestamp) -> float:
     start = (fecha - timedelta(days=7)).strftime("%Y-%m-%d")
     end = (fecha + timedelta(days=1)).strftime("%Y-%m-%d")
     try:
+        # Catch generic exceptions like YFTzMissingError or others
         data = yf.download(ticker_yf, start=start, end=end, progress=False, auto_adjust=True)
-    except: return float("nan")
+    except Exception:
+        return float("nan")
+        
     if data.empty: return float("nan")
     data = data[data.index <= fecha]
     if data.empty: 
-        val = data["Close"].iloc[0]
+        val = data["Close"].iloc[0] if len(data) > 0 else float("nan")
         return float(val.iloc[0]) if isinstance(val, pd.Series) else float(val)
     val = data["Close"].iloc[-1]
     return float(val.iloc[0]) if isinstance(val, pd.Series) else float(val)
@@ -198,7 +201,7 @@ def get_price_yahoo(ticker: str, mercado: str, moneda: str, fecha: pd.Timestamp,
         elif any(x in mercado_upper for x in ["LOND", "LSE", "UK", "LONDRES", "LON"]): ticker_yf = f"{ticker}.L"
         elif any(x in mercado_upper for x in ["PAR", "PARIS", "FRANCIA", "EPA"]): ticker_yf = f"{ticker}.PA"
         elif any(x in mercado_upper for x in ["AMS", "AMSTERDAM", "HOLANDA"]): ticker_yf = f"{ticker}.AS"
-        elif any(x in mercado_upper for x in ["XETRA", "GER", "DE", "ALEMANIA", "FRANKFURT", "FRA"]): ticker_yf = f"{ticker}.DE"
+        elif any(x in mercado_upper for x in ["XETRA", "GER", "DE", "ALEMANIA", "FRANKFURT", "FRA", "ETR"]): ticker_yf = f"{ticker}.DE"
         elif any(x in mercado_upper for x in ["MIL", "MILAN", "ITALIA", "BIT"]): ticker_yf = f"{ticker}.MI"
         elif any(x in mercado_upper for x in ["TSE", "TORONTO", "CAN", "CANADA"]): ticker_yf = f"{ticker}.TO"
         else:
@@ -244,29 +247,35 @@ def sanitizar_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     # Eliminar columnas sin nombre válido (NaN)
     df = df.loc[:, df.columns.notna()]
     
-    # Forzar tipos numéricos en columnas conocidas
+    # Lista ampliada de columnas que sabemos que deben ser numéricas
     cols_numeric = [
         "titulos", "precio_compra_eur", "comision_compra_eur", "coste_compra_eur",
         "titulos_venta", "precio_venta", "comision_venta", "importe_venta_eur",
         "cantidad", "cantidad_venta", 
-        "Valor\nactual (€)", "Diferencia", "Cotización\nactual (€)",
-        "Valor actual (€)", "Cotización actual (€)" # Variantes sin salto de linea
+        "Valor\nactual (€)", "Diferencia", "Cotización\nactual (€)", "Cotización\ninicio año (€)",
+        "Valor actual (€)", "Cotización actual (€)", "Cotización inicio año (€)"
     ]
     
     for col in df.columns:
-        # Si es una de las columnas numéricas conocidas o termina en "EUR" o "Cotiz" o "FX"
-        if col in cols_numeric or str(col).endswith("EUR") or str(col).endswith("Cotiz") or str(col).endswith("FX"):
-            # Usamos loc para evitar SettingWithCopyWarning
+        # Detectar columnas numéricas por nombre (incluyendo fin en EUR, Cotiz, FX, Unidades)
+        is_numeric_col = (
+            col in cols_numeric or 
+            str(col).endswith("EUR") or 
+            str(col).endswith("Cotiz") or 
+            str(col).endswith("FX") or 
+            str(col).endswith("Unidades")
+        )
+
+        if is_numeric_col:
+            # Forzar conversión a numérico, convirtiendo errores (como #REF!) a NaN y luego a 0.0
+            # Usando loc para evitar SettingWithCopyWarning
             df.loc[:, col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
         
-        # Si la columna es object, intentar detectar si es todo numérico o mixto
+        # Si la columna es object pero no está en la lista blanca,
+        # intentamos limpiar strings típicos de error de Excel por si acaso
         elif df[col].dtype == "object":
-            try:
-                # Si al convertir a numérico no perdemos datos (salvo los nulos), es numérico
-                # Pero aquí es arriesgado. Mejor solo tratar las conocidas.
-                pass
-            except:
-                pass
+            # Reemplazar valores de error explícitos por None
+            df[col] = df[col].replace(["#REF!", "#N/A", "#VALUE!", "#DIV/0!", "#NOMBRE?"], None)
                 
     return df
 
@@ -279,6 +288,7 @@ def calcular_valores_valores(df_raw: pd.DataFrame, fechas_valoracion: list[pd.Ti
         fx_rates = df.apply(lambda r: get_exchange_rate_yahoo(r.get("moneda"), fecha), axis=1)
         valor_eur = unidades * precios * fx_rates
         fecha_str = fecha.strftime("%Y-%m-%d")
+        resultado[f"{fecha_str} Unidades"] = unidades
         resultado[f"{fecha_str} FX"] = fx_rates
         resultado[f"{fecha_str} Cotiz"] = precios
         resultado[f"{fecha_str} Valor EUR"] = valor_eur
@@ -294,6 +304,7 @@ def calcular_valores_criptos(df_raw: pd.DataFrame, fechas_valoracion: list[pd.Ti
         fx_rates = df.apply(lambda r: get_exchange_rate_yahoo(r.get("moneda"), fecha), axis=1)
         valor_eur = unidades * precios * fx_rates
         fecha_str = fecha.strftime("%Y-%m-%d")
+        resultado[f"{fecha_str} Unidades"] = unidades
         resultado[f"{fecha_str} FX"] = fx_rates
         resultado[f"{fecha_str} Cotiz"] = precios
         resultado[f"{fecha_str} Valor EUR"] = valor_eur
@@ -544,6 +555,39 @@ def show_success_dialog(msg):
     if st.button("Cerrar"):
         st.rerun()
 
+def mostrar_fila_debug(ticker, mercado, unidades, cotiz, fx, val_eur):
+    """
+    Muestra una fila de debug con el formato solicitado.
+    """
+    c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 1])
+    
+    # Estilo condicional
+    # Si cotiz es 0 o nan, marcamos error
+    is_error = pd.isna(cotiz) or cotiz == 0
+    
+    if is_error:
+        # Usamos contenedor de error para toda la fila o solo el texto en rojo
+        # Mejor usar st.error para la fila completa sería muy grande, 
+        # así que usamos markdown con color.
+        color = "red"
+        icon = "❌"
+    else:
+        color = "inherit" # o green
+        icon = "✅"
+    
+    # Helper estilo
+    def style(txt, bold=False):
+        fw = "bold" if bold else "normal"
+        return f'<span style="color:{color}; font-weight:{fw};">{txt}</span>'
+
+    c1.markdown(f"{icon} {style(ticker, True)}", unsafe_allow_html=True)
+    c2.markdown(style(f"{unidades:.2f}"), unsafe_allow_html=True)
+    c3.markdown(style(mercado), unsafe_allow_html=True)
+    c4.markdown(style(f"{cotiz:.2f}" if not pd.isna(cotiz) else "N/A"), unsafe_allow_html=True)
+    c5.markdown(style(f"{fx:.4f}" if not pd.isna(fx) else "N/A"), unsafe_allow_html=True)
+    c6.markdown(style(f"**{val_eur:.2f} €**"), unsafe_allow_html=True)
+
+
 def main():
     # Header profesional
     st.markdown(f'''
@@ -781,6 +825,58 @@ def main():
             df_import = st.session_state["val_df_import"]
 
             st.success("Cálculo completado (o recuperado de sesión).")
+            
+            # --- DEBUG VIEW REQUESTED BY USER ---
+            st.divider()
+            with st.expander("🛠️ DEBUG: Detalle de Valoración (Línea por línea)", expanded=True):
+                
+                # Obtener fechas procesadas de columnas
+                all_cols = list(df_val_valorados.columns) + list(df_crip_valoradas.columns)
+                date_cols = [c for c in all_cols if " Cotiz" in c]
+                fechas_proc = sorted(list(set([c.split(" ")[0] for c in date_cols])))
+                
+                for f in fechas_proc:
+                    st.markdown(f"### 📅 Fecha: {f}")
+                    
+                    # Encabezados
+                    c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 1])
+                    c1.markdown("**Ticker**")
+                    c2.markdown("**Unidades**")
+                    c3.markdown("**Mercado**")
+                    c4.markdown("**Cotiz (Orig)**")
+                    c5.markdown("**FX**")
+                    c6.markdown("**Valor EUR**")
+                    st.divider()
+                    
+                    # 1. VALORES
+                    if not df_val_valorados.empty:
+                        for _, row in df_val_valorados.iterrows():
+                             # Usamos la columna calculada "Unidades" si existe, si no fallback
+                             unidades = row.get(f"{f} Unidades", 0.0)
+                             if unidades > 0:
+                                 ticker = row.get("ticker", "")
+                                 mercado = row.get("mercado", "")
+                                 cotiz = row.get(f"{f} Cotiz", 0.0)
+                                 fx = row.get(f"{f} FX", 0.0)
+                                 val_eur = row.get(f"{f} Valor EUR", 0.0)
+                                 
+                                 mostrar_fila_debug(ticker, mercado, unidades, cotiz, fx, val_eur)
+                                 
+                    # 2. CRIPTOS
+                    if not df_crip_valoradas.empty:
+                        for _, row in df_crip_valoradas.iterrows():
+                             unidades = row.get(f"{f} Unidades", 0.0)
+                             if unidades > 0:
+                                 ticker = row.get("ticker", "")
+                                 mercado = row.get("mercado", "")
+                                 cotiz = row.get(f"{f} Cotiz", 0.0)
+                                 fx = row.get(f"{f} FX", 0.0)
+                                 val_eur = row.get(f"{f} Valor EUR", 0.0)
+                                 
+                                 mostrar_fila_debug(ticker, mercado, unidades, cotiz, fx, val_eur)
+
+            # ------------------------------------
+            
             st.subheader("Resultado Valoración")
             st.dataframe(df_val_valorados, width="stretch")
             st.dataframe(df_crip_valoradas, width="stretch")

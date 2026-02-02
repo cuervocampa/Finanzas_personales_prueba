@@ -12,3 +12,6 @@ DB_PATH = DATA_DIR / "movimientos.db"
 
 # Nombre de la tabla principal de movimientos
 TABLE_MOVIMIENTOS = "movimientos"
+
+# Nombre de la tabla de posiciones (cartera de valores/criptos)
+TABLE_POSICIONES = "posiciones"

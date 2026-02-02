@@ -731,41 +731,138 @@ def get_value_at_date(row, target_date):
     except:
         return 0.0
 
+def get_period_return(row, period_start, period_end):
+    """
+    Calcula la rentabilidad acumulada de una posición durante un periodo específico.
+    
+    Rentabilidad del periodo = Valor al final del periodo - Valor al inicio del periodo
+    
+    Casos:
+    1. Comprada ANTES del periodo, abierta al final: 
+       Rentabilidad = Valor(fin periodo) - Valor(inicio periodo)
+    
+    2. Comprada DURANTE el periodo, abierta al final:
+       Rentabilidad = Valor(fin periodo) - Valor de adquisición
+    
+    3. Comprada ANTES del periodo, vendida DURANTE el periodo:
+       Rentabilidad = Valor de venta - Valor(inicio periodo)
+    
+    4. Comprada DURANTE el periodo, vendida DURANTE el periodo:
+       Rentabilidad = Valor de venta - Valor de adquisición
+    
+    5. Comprada DESPUÉS del periodo: Rentabilidad = 0
+    
+    6. Vendida ANTES del periodo: Rentabilidad = 0
+    """
+    f_compra = row["Fecha de adquisición"]
+    f_venta = row["Fecha de venta"]
+    cantidad = row["Número de acciones/criptos"]
+    valor_adquisicion = row["Valor de adquisición"]
+    valor_venta = row["Valor de venta"]
+    
+    # Validaciones básicas
+    if pd.isna(f_compra) or pd.isna(cantidad) or cantidad == 0:
+        return 0.0
+    
+    # Caso 5: Comprada después del periodo → sin rentabilidad en este periodo
+    if f_compra > period_end:
+        return 0.0
+    
+    # Caso 6: Vendida antes del inicio del periodo → sin rentabilidad en este periodo
+    if pd.notna(f_venta) and f_venta < period_start:
+        return 0.0
+    
+    # Obtener datos del ticker
+    ticker = row["Ticker/Moneda"]
+    mercado = row["Mercado"]
+    moneda = row["Moneda"]
+    tipo = "valor" if row["Tipo"] == "Acción" else "cripto"
+    
+    # --- Determinar VALOR INICIAL del periodo ---
+    if f_compra >= period_start:
+        # Comprada durante el periodo: valor inicial = valor de adquisición
+        valor_inicio = valor_adquisicion if pd.notna(valor_adquisicion) else 0.0
+    else:
+        # Comprada antes del periodo: valor inicial = valoración al inicio del periodo
+        ts_start = pd.Timestamp(period_start)
+        try:
+            price_start = get_price_yahoo(ticker, mercado, moneda, ts_start, tipo)
+            fx_start = get_exchange_rate_yahoo(moneda, ts_start)
+            if pd.notna(price_start) and pd.notna(fx_start):
+                valor_inicio = cantidad * price_start * fx_start
+            else:
+                # Fallback: usar valor de adquisición
+                valor_inicio = valor_adquisicion if pd.notna(valor_adquisicion) else 0.0
+        except:
+            valor_inicio = valor_adquisicion if pd.notna(valor_adquisicion) else 0.0
+    
+    # --- Determinar VALOR FINAL del periodo ---
+    if pd.notna(f_venta) and f_venta <= period_end:
+        # Vendida durante el periodo: valor final = valor de venta
+        valor_fin = valor_venta if pd.notna(valor_venta) else 0.0
+    else:
+        # Abierta al final del periodo: valor final = valoración al final del periodo
+        ts_end = pd.Timestamp(period_end)
+        try:
+            price_end = get_price_yahoo(ticker, mercado, moneda, ts_end, tipo)
+            fx_end = get_exchange_rate_yahoo(moneda, ts_end)
+            if pd.notna(price_end) and pd.notna(fx_end):
+                valor_fin = cantidad * price_end * fx_end
+            else:
+                # Fallback: si no hay precio, asumir mismo valor que al inicio (rentabilidad 0)
+                valor_fin = valor_inicio
+        except:
+            valor_fin = valor_inicio
+    
+    # Calcular rentabilidad del periodo
+    return valor_fin - valor_inicio
+
 # Calcular columnas históricas si hay periodos
+# Ahora mostramos RENTABILIDAD del periodo (ganancia/pérdida) en lugar de valor absoluto
 period_cols = []
 if period_ends:
-    progress_text = "Calculando histórico por periodos. Esto puede tardar..."
+    progress_text = "Calculando rentabilidad por periodos. Esto puede tardar..."
     my_bar = st.progress(0, text=progress_text)
     total_steps = len(period_ends)
     
     for i, p_date in enumerate(period_ends):
-        # Generar nombre de columna
+        # Determinar fecha inicio y fin del periodo
         if period_option == "Anual":
+            period_start = date(p_date.year, 1, 1)
+            period_end = p_date  # Fin de año o fecha actual para YTD
             # Si es la fecha de hoy, marcar como año en curso (YTD = Year To Date)
             if p_date == today:
-                col_name = f"{p_date.year} (YTD)"
+                col_name = f"Rtab. {p_date.year} (YTD)"
             else:
-                col_name = p_date.strftime("%Y")
+                col_name = f"Rtab. {p_date.year}"
         elif period_option == "Trimestral":
+            # Determinar inicio del trimestre
+            q = (p_date.month - 1) // 3 + 1
+            period_start = date(p_date.year, (q - 1) * 3 + 1, 1)
+            period_end = p_date
             if p_date == today:
-                col_name = p_date.strftime("%Y-%m-%d") + " (QTD)"
+                col_name = f"Rtab. {p_date.strftime('%Y-Q')}{q} (QTD)"
             else:
-                col_name = p_date.strftime("%Y-%m-%d")
+                col_name = f"Rtab. {p_date.strftime('%Y-Q')}{q}"
         else:  # Mensual
+            period_start = date(p_date.year, p_date.month, 1)
+            period_end = p_date
             if p_date == today:
-                col_name = p_date.strftime("%Y-%m-%d") + " (MTD)"
+                col_name = f"Rtab. {p_date.strftime('%Y-%m')} (MTD)"
             else:
-                col_name = p_date.strftime("%Y-%m-%d")
+                col_name = f"Rtab. {p_date.strftime('%Y-%m')}"
         
         # Evitar duplicados si end_d coincide con un periodo
         if col_name in df_filtered.columns: continue
         
         period_cols.append(col_name)
         
-        # Calcular columna
-        # Optimizacion: Solo calcular para filas activas en esa fecha
-        # Pero apply es más simple de leer.
-        df_filtered[col_name] = df_filtered.apply(lambda r, pd=p_date: get_value_at_date(r, pd), axis=1)
+        # Calcular columna de RENTABILIDAD del periodo
+        # Usa get_period_return para calcular ganancia/pérdida
+        df_filtered[col_name] = df_filtered.apply(
+            lambda r, ps=period_start, pe=period_end: get_period_return(r, ps, pe), 
+            axis=1
+        )
         
         my_bar.progress((i + 1) / total_steps, text=f"Calculando {col_name}...")
         
@@ -1427,7 +1524,8 @@ df_edited[["Inversión Inicial", "Valor Final", "PnL €", "ROI %", "Días", "CA
 
 # Preparación de datos para YTD
 year_current = end_d.year
-prev_year_end = date(year_current - 1, 12, 31)
+# Usamos 1 de enero como fecha de referencia para YTD (consistente con calc_resultado_ytd)
+inicio_anio_ref = date(year_current, 1, 1)
 
 def get_ytd_start_val(row):
     # Si no hay fecha de adquisición, 0
@@ -1436,8 +1534,8 @@ def get_ytd_start_val(row):
     # Si comprada este año (o después del cierre anterior), coste
     if row["Fecha de adquisición"].year >= year_current:
         return row["Valor de adquisición"]
-    # Si no, valor a cierre año anterior
-    return get_value_at_date(row, prev_year_end)
+    # Si no, valor al 1 de enero del año actual
+    return get_value_at_date(row, inicio_anio_ref)
 
 # Calculamos valor inicio año solo si es necesario (para métricas YTD)
 # Lo hacemos sobre df_edited para tener coherencia, aunque el valor histórico viene de Yahoo

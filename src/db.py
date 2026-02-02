@@ -1,7 +1,7 @@
 import sqlite3
 from contextlib import contextmanager
 
-from .config import DB_PATH, TABLE_MOVIMIENTOS
+from .config import DB_PATH, TABLE_MOVIMIENTOS, TABLE_POSICIONES
 
 
 @contextmanager
@@ -23,7 +23,7 @@ def get_connection():
 
 def init_db():
     """
-    Crea la tabla principal de movimientos si no existe.
+    Crea las tablas principales si no existen.
     """
     ddl_movimientos = f"""
     CREATE TABLE IF NOT EXISTS {TABLE_MOVIMIENTOS} (
@@ -45,8 +45,28 @@ def init_db():
     );
     """
 
+    ddl_posiciones = f"""
+    CREATE TABLE IF NOT EXISTS {TABLE_POSICIONES} (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticker TEXT NOT NULL,
+        tipo TEXT NOT NULL,
+        mercado TEXT,
+        broker_exchange TEXT,
+        nombre TEXT,
+        moneda TEXT,
+        operacion INTEGER,
+        cantidad REAL NOT NULL,
+        fecha_compra TEXT NOT NULL,
+        valor_compra REAL NOT NULL,
+        fecha_venta TEXT,
+        valor_venta REAL,
+        hash_unico TEXT UNIQUE
+    );
+    """
+
     with get_connection() as conn:
         conn.executescript(ddl_movimientos)
+        conn.executescript(ddl_posiciones)
 
 
 if __name__ == "__main__":

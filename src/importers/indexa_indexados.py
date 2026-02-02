@@ -77,7 +77,7 @@ def cargar_valores_indexa(
     Mapeo a BBDD:
       - entidad  = "INDEXA"
       - cuenta   = "Indexados"
-      - fecha    = 'Fecha valor'
+      - fecha    = 'Fecha valor' (o 'Fecha')
       - importe  = 'Aportaciones netas del día (€)'
       - saldo    = 'EN EUROS (€)'
       - descripcion = "INDEXA - Indexados"
@@ -93,7 +93,12 @@ def cargar_valores_indexa(
     df_raw.columns = [str(c).strip() for c in df_raw.columns]
 
     # Buscamos las columnas relevantes por prefijo
-    col_fecha = _buscar_columna(df_raw, "Fecha valor")
+    # Algunos CSV traen 'Fecha valor' y otros 'Fecha'
+    try:
+        col_fecha = _buscar_columna(df_raw, "Fecha valor")
+    except ValueError:
+        col_fecha = _buscar_columna(df_raw, "Fecha")
+
     col_saldo = _buscar_columna(df_raw, "EN EUROS")
     col_aport = _buscar_columna(df_raw, "Aportaciones netas del día")
 

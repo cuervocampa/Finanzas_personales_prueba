@@ -73,6 +73,14 @@ IMPORTADORES_CONFIG = {
         "nombre": "PLUXEE - Pluxee",
         "func": cargar_movimientos_pluxee,
     },
+    ("MY", "Mynvestor"): {
+        "nombre": "MYINVESTOR - Cuenta efectivo",
+        "func": cargar_movimientos_generica,
+    },
+    ("MY", "VALORES"): {
+        "nombre": "MYINVESTOR - Valores",
+        "func": cargar_movimientos_generica,
+    },
 }
 
 # -------------------------------------------------------------------------
